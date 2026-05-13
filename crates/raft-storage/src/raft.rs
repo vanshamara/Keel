@@ -199,7 +199,11 @@ impl RaftStorage {
         Ok(())
     }
 
-    pub fn sync(&self) -> Result<(), RaftStorageError> {
+    pub fn needs_sync(&self) -> bool {
+        self.wal.needs_sync()
+    }
+
+    pub fn sync(&mut self) -> Result<(), RaftStorageError> {
         self.wal.sync()?;
 
         Ok(())
@@ -690,6 +694,30 @@ mod tests {
                 },
             ]
         );
+
+        remove_test_file(&path);
+    }
+
+    #[test]
+    fn storage_tracks_unsynced_persistence_actions_until_sync() {
+        let path = test_path("storage_dirty_tracking");
+        let mut storage = RaftStorage::open(&path).expect("storage should open");
+
+        assert!(!storage.needs_sync());
+
+        storage
+            .persist_hard_state(HardState {
+                current_term: 1,
+                voted_for: Some(1),
+                commit_index: 0,
+            })
+            .expect("hard state persist should succeed");
+
+        assert!(storage.needs_sync());
+
+        storage.sync().expect("sync should succeed");
+
+        assert!(!storage.needs_sync());
 
         remove_test_file(&path);
     }

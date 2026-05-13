@@ -58,6 +58,7 @@ pub struct Wal {
     path: PathBuf,
     records: Vec<WalRecord>,
     end_offset: u64,
+    needs_sync: bool,
 }
 
 impl Wal {
@@ -77,6 +78,7 @@ impl Wal {
             path,
             records,
             end_offset,
+            needs_sync: false,
         })
     }
 
@@ -90,6 +92,10 @@ impl Wal {
 
     pub fn end_offset(&self) -> u64 {
         self.end_offset
+    }
+
+    pub fn needs_sync(&self) -> bool {
+        self.needs_sync
     }
 
     pub fn append(&mut self, data: &[u8]) -> Result<WalRecord, WalError> {
@@ -108,12 +114,14 @@ impl Wal {
             data: data.to_vec(),
         };
         self.records.push(record.clone());
+        self.needs_sync = true;
 
         Ok(record)
     }
 
-    pub fn sync(&self) -> Result<(), WalError> {
+    pub fn sync(&mut self) -> Result<(), WalError> {
         self.file.sync_data()?;
+        self.needs_sync = false;
 
         Ok(())
     }
@@ -274,6 +282,31 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].data, b"first");
         assert_eq!(records[1].data, b"second");
+
+        remove_test_file(&path);
+    }
+
+    #[test]
+    fn wal_tracks_unsynced_appends_until_sync() {
+        let path = test_wal_path("dirty_tracking");
+        let mut wal = Wal::open(&path).expect("wal should open");
+
+        assert!(!wal.needs_sync());
+
+        wal.append(b"first").expect("append should succeed");
+
+        assert!(wal.needs_sync());
+
+        wal.sync().expect("wal sync should succeed");
+
+        assert!(!wal.needs_sync());
+
+        drop(wal);
+
+        let wal = Wal::open(&path).expect("wal should reopen");
+
+        assert!(!wal.needs_sync());
+        assert_eq!(wal.records().len(), 1);
 
         remove_test_file(&path);
     }

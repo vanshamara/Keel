@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod hard_state;
 pub mod raft;
 pub mod wal;
 

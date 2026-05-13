@@ -117,7 +117,7 @@ impl DemoRuntime {
             .collect()
     }
 
-    fn sync(&self) {
+    fn sync(&mut self) {
         self.storage.sync().expect("storage should sync");
     }
 
