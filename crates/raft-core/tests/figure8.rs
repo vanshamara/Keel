@@ -20,6 +20,7 @@ fn previous_term_entry_is_not_committed_by_replica_count_only() {
             kind: EntryKind::Command(b"old-term-entry".to_vec()),
         }],
         leader_commit: 0,
+        read_id: None,
     });
 
     node.tick();
@@ -44,6 +45,7 @@ fn previous_term_entry_is_not_committed_by_replica_count_only() {
         match_index: 1,
         conflict_index: 0,
         conflict_term: None,
+        read_id: None,
     });
     node.step(Message::AppendEntriesResponse {
         from: 3,
@@ -52,6 +54,7 @@ fn previous_term_entry_is_not_committed_by_replica_count_only() {
         match_index: 1,
         conflict_index: 0,
         conflict_term: None,
+        read_id: None,
     });
 
     assert_eq!(node.commit_index(), 0);
@@ -63,6 +66,7 @@ fn previous_term_entry_is_not_committed_by_replica_count_only() {
         match_index: 2,
         conflict_index: 0,
         conflict_term: None,
+        read_id: None,
     });
 
     assert_eq!(node.commit_index(), 2);

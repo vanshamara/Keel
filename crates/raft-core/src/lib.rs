@@ -6,6 +6,7 @@ pub type NodeId = u64;
 pub type LogIndex = u64;
 pub type Term = u64;
 pub type ProposalId = u64;
+pub type ReadId = u64;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Config {
@@ -103,6 +104,7 @@ pub enum Message {
         prev_log_term: Term,
         entries: Vec<LogEntry>,
         leader_commit: LogIndex,
+        read_id: Option<ReadId>,
     },
     AppendEntriesResponse {
         from: NodeId,
@@ -111,10 +113,14 @@ pub enum Message {
         match_index: LogIndex,
         conflict_index: LogIndex,
         conflict_term: Option<Term>,
+        read_id: Option<ReadId>,
     },
     Propose {
         id: ProposalId,
         data: Vec<u8>,
+    },
+    ReadIndexReq {
+        id: ReadId,
     },
     Tick,
 }
@@ -122,6 +128,12 @@ pub enum Message {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProposalResult {
     Committed { index: LogIndex },
+    NotLeader { leader_id: Option<NodeId> },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReadIndexResult {
+    Ready { index: LogIndex },
     NotLeader { leader_id: Option<NodeId> },
 }
 
@@ -150,6 +162,38 @@ pub enum Action {
         id: ProposalId,
         result: ProposalResult,
     },
+    NotifyReadIndex {
+        id: ReadId,
+        result: ReadIndexResult,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PendingReadIndex {
+    read_index: Option<LogIndex>,
+    acks: BTreeSet<NodeId>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct AppendEntriesInput {
+    from: NodeId,
+    term: Term,
+    prev_log_index: LogIndex,
+    prev_log_term: Term,
+    entries: Vec<LogEntry>,
+    leader_commit: LogIndex,
+    read_id: Option<ReadId>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct AppendEntriesResponseInput {
+    from: NodeId,
+    term: Term,
+    success: bool,
+    match_index: LogIndex,
+    conflict_index: LogIndex,
+    conflict_term: Option<Term>,
+    read_id: Option<ReadId>,
 }
 
 #[derive(Clone, Debug)]
@@ -170,6 +214,7 @@ pub struct Node {
     next_index: BTreeMap<NodeId, LogIndex>,
     match_index: BTreeMap<NodeId, LogIndex>,
     pending_proposals: BTreeMap<LogIndex, Vec<ProposalId>>,
+    pending_reads: BTreeMap<ReadId, PendingReadIndex>,
 }
 
 impl Node {
@@ -192,6 +237,7 @@ impl Node {
             next_index: BTreeMap::new(),
             match_index: BTreeMap::new(),
             pending_proposals: BTreeMap::new(),
+            pending_reads: BTreeMap::new(),
         }
     }
 
@@ -262,14 +308,16 @@ impl Node {
                 prev_log_term,
                 entries,
                 leader_commit,
-            } => self.handle_append_entries(
+                read_id,
+            } => self.handle_append_entries(AppendEntriesInput {
                 from,
                 term,
                 prev_log_index,
                 prev_log_term,
                 entries,
                 leader_commit,
-            ),
+                read_id,
+            }),
             Message::AppendEntriesResponse {
                 from,
                 term,
@@ -277,15 +325,18 @@ impl Node {
                 match_index,
                 conflict_index,
                 conflict_term,
-            } => self.handle_append_entries_response(
+                read_id,
+            } => self.handle_append_entries_response(AppendEntriesResponseInput {
                 from,
                 term,
                 success,
                 match_index,
                 conflict_index,
                 conflict_term,
-            ),
+                read_id,
+            }),
             Message::Propose { id, data } => self.handle_propose(id, data),
+            Message::ReadIndexReq { id } => self.handle_read_index_req(id),
         }
     }
 
@@ -401,19 +452,20 @@ impl Node {
         actions
     }
 
-    fn handle_append_entries(
-        &mut self,
-        from: NodeId,
-        term: Term,
-        prev_log_index: LogIndex,
-        prev_log_term: Term,
-        entries: Vec<LogEntry>,
-        leader_commit: LogIndex,
-    ) -> Vec<Action> {
+    fn handle_append_entries(&mut self, input: AppendEntriesInput) -> Vec<Action> {
+        let AppendEntriesInput {
+            from,
+            term,
+            prev_log_index,
+            prev_log_term,
+            entries,
+            leader_commit,
+            read_id,
+        } = input;
         let mut actions = Vec::new();
 
         if term < self.current_term {
-            actions.push(self.reject_append(from, self.last_log_index() + 1, None));
+            actions.push(self.reject_append(from, self.last_log_index() + 1, None, read_id));
             return actions;
         }
 
@@ -425,7 +477,7 @@ impl Node {
         self.reset_election_timer(&mut actions);
 
         if prev_log_index > self.last_log_index() {
-            actions.push(self.reject_append(from, self.last_log_index() + 1, None));
+            actions.push(self.reject_append(from, self.last_log_index() + 1, None, read_id));
             return actions;
         }
 
@@ -434,7 +486,7 @@ impl Node {
             let conflict_index = conflict_term
                 .and_then(|term| self.first_index_of_term(term))
                 .unwrap_or(self.last_log_index() + 1);
-            actions.push(self.reject_append(from, conflict_index, conflict_term));
+            actions.push(self.reject_append(from, conflict_index, conflict_term, read_id));
             return actions;
         }
 
@@ -455,21 +507,23 @@ impl Node {
                 match_index: leader_match_index,
                 conflict_index: 0,
                 conflict_term: None,
+                read_id,
             },
         });
 
         actions
     }
 
-    fn handle_append_entries_response(
-        &mut self,
-        from: NodeId,
-        term: Term,
-        success: bool,
-        match_index: LogIndex,
-        conflict_index: LogIndex,
-        conflict_term: Option<Term>,
-    ) -> Vec<Action> {
+    fn handle_append_entries_response(&mut self, input: AppendEntriesResponseInput) -> Vec<Action> {
+        let AppendEntriesResponseInput {
+            from,
+            term,
+            success,
+            match_index,
+            conflict_index,
+            conflict_term,
+            read_id,
+        } = input;
         let mut actions = Vec::new();
 
         if term > self.current_term {
@@ -484,6 +538,9 @@ impl Node {
         if success {
             self.match_index.insert(from, match_index);
             self.next_index.insert(from, match_index + 1);
+            if let Some(id) = read_id {
+                self.ack_read_index(id, from);
+            }
 
             let old_commit = self.commit_index;
             self.advance_commit(&mut actions);
@@ -492,6 +549,7 @@ impl Node {
             } else if self.next_index.get(&from).copied().unwrap_or(1) <= self.last_log_index() {
                 self.send_append_to(from, &mut actions);
             }
+            self.finish_ready_reads(&mut actions);
         } else {
             let next = self.backtracked_next_index(conflict_index, conflict_term);
             self.next_index.insert(from, next);
@@ -516,6 +574,40 @@ impl Node {
         self.append_local_entry(EntryKind::Command(data), Some(id), &mut actions);
         self.broadcast_append(&mut actions);
         self.advance_commit(&mut actions);
+        actions
+    }
+
+    fn handle_read_index_req(&mut self, id: ReadId) -> Vec<Action> {
+        let mut actions = Vec::new();
+
+        if self.role != Role::Leader {
+            actions.push(Action::NotifyReadIndex {
+                id,
+                result: ReadIndexResult::NotLeader {
+                    leader_id: self.leader_id,
+                },
+            });
+            return actions;
+        }
+
+        let mut acks = BTreeSet::new();
+        acks.insert(self.config.id);
+        let read_index = if self.has_committed_current_term_entry() {
+            Some(self.commit_index)
+        } else {
+            None
+        };
+
+        self.pending_reads
+            .insert(id, PendingReadIndex { read_index, acks });
+
+        if read_index.is_some() {
+            self.broadcast_read_index(id, &mut actions);
+        } else {
+            self.broadcast_append(&mut actions);
+        }
+
+        self.finish_ready_reads(&mut actions);
         actions
     }
 
@@ -593,6 +685,7 @@ impl Node {
         self.votes_rejected.clear();
         self.next_index.clear();
         self.match_index.clear();
+        self.reject_pending_reads(actions);
         if term_changed {
             self.voted_for = None;
             actions.push(Action::PersistHardState {
@@ -681,6 +774,31 @@ impl Node {
                 prev_log_term: self.term_at(prev_log_index).unwrap_or(0),
                 entries,
                 leader_commit: self.commit_index,
+                read_id: None,
+            },
+        });
+    }
+
+    fn broadcast_read_index(&self, read_id: ReadId, actions: &mut Vec<Action>) {
+        for to in self.config.peers() {
+            self.send_read_index_to(to, read_id, actions);
+        }
+    }
+
+    fn send_read_index_to(&self, to: NodeId, read_id: ReadId, actions: &mut Vec<Action>) {
+        let next_index = self.next_index.get(&to).copied().unwrap_or(1).max(1);
+        let prev_log_index = next_index.saturating_sub(1);
+
+        actions.push(Action::SendMessage {
+            to,
+            msg: Message::AppendEntries {
+                from: self.config.id,
+                term: self.current_term,
+                prev_log_index,
+                prev_log_term: self.term_at(prev_log_index).unwrap_or(0),
+                entries: Vec::new(),
+                leader_commit: self.commit_index,
+                read_id: Some(read_id),
             },
         });
     }
@@ -690,6 +808,7 @@ impl Node {
         to: NodeId,
         conflict_index: LogIndex,
         conflict_term: Option<Term>,
+        read_id: Option<ReadId>,
     ) -> Action {
         Action::SendMessage {
             to,
@@ -700,6 +819,7 @@ impl Node {
                 match_index: 0,
                 conflict_index,
                 conflict_term,
+                read_id,
             },
         }
     }
@@ -784,6 +904,77 @@ impl Node {
                     });
                 }
             }
+        }
+
+        self.finish_ready_reads(actions);
+    }
+
+    fn ack_read_index(&mut self, id: ReadId, from: NodeId) {
+        if let Some(pending) = self.pending_reads.get_mut(&id) {
+            pending.acks.insert(from);
+        }
+    }
+
+    fn finish_ready_reads(&mut self, actions: &mut Vec<Action>) {
+        self.activate_ready_read_indexes(actions);
+
+        let ready_reads = self
+            .pending_reads
+            .iter()
+            .filter_map(|(id, pending)| {
+                let read_index = pending.read_index?;
+                let has_quorum = pending.acks.len() >= self.config.majority();
+                let has_applied = self.last_applied >= read_index;
+
+                (has_quorum && has_applied).then_some((*id, read_index))
+            })
+            .collect::<Vec<_>>();
+
+        for (id, read_index) in ready_reads {
+            self.pending_reads.remove(&id);
+            actions.push(Action::NotifyReadIndex {
+                id,
+                result: ReadIndexResult::Ready { index: read_index },
+            });
+        }
+    }
+
+    fn activate_ready_read_indexes(&mut self, actions: &mut Vec<Action>) {
+        if self.role != Role::Leader || !self.has_committed_current_term_entry() {
+            return;
+        }
+
+        let read_ids = self
+            .pending_reads
+            .iter()
+            .filter_map(|(id, pending)| pending.read_index.is_none().then_some(*id))
+            .collect::<Vec<_>>();
+
+        for id in read_ids {
+            if let Some(pending) = self.pending_reads.get_mut(&id) {
+                pending.read_index = Some(self.commit_index);
+                pending.acks.clear();
+                pending.acks.insert(self.config.id);
+            }
+            self.broadcast_read_index(id, actions);
+        }
+    }
+
+    fn has_committed_current_term_entry(&self) -> bool {
+        self.commit_index > 0 && self.term_at(self.commit_index) == Some(self.current_term)
+    }
+
+    fn reject_pending_reads(&mut self, actions: &mut Vec<Action>) {
+        let read_ids = self.pending_reads.keys().copied().collect::<Vec<_>>();
+
+        for id in read_ids {
+            self.pending_reads.remove(&id);
+            actions.push(Action::NotifyReadIndex {
+                id,
+                result: ReadIndexResult::NotLeader {
+                    leader_id: self.leader_id,
+                },
+            });
         }
     }
 

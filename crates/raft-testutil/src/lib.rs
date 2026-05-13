@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 use raft_core::{
-    Action, Config, EntryKind, LogEntry, Message, Node, NodeId, ProposalResult, Role, Term,
+    Action, Config, EntryKind, LogEntry, Message, Node, NodeId, ProposalResult, ReadIndexResult,
+    Role, Term,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -19,6 +20,13 @@ pub struct ProposalNotification {
     pub result: ProposalResult,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReadIndexNotification {
+    pub node_id: NodeId,
+    pub read_id: u64,
+    pub result: ReadIndexResult,
+}
+
 #[derive(Clone, Debug)]
 pub struct Cluster {
     nodes: BTreeMap<NodeId, Node>,
@@ -26,6 +34,7 @@ pub struct Cluster {
     blocked: BTreeSet<(NodeId, NodeId)>,
     applied: BTreeMap<NodeId, Vec<LogEntry>>,
     notifications: Vec<ProposalNotification>,
+    read_notifications: Vec<ReadIndexNotification>,
     observed_terms: BTreeMap<NodeId, Term>,
     random: DeterministicRandom,
 }
@@ -47,6 +56,7 @@ impl Cluster {
             blocked: BTreeSet::new(),
             applied: BTreeMap::new(),
             notifications: Vec::new(),
+            read_notifications: Vec::new(),
             observed_terms: BTreeMap::new(),
             random: DeterministicRandom::new(seed),
         };
@@ -119,6 +129,10 @@ impl Cluster {
 
     pub fn notifications(&self) -> &[ProposalNotification] {
         &self.notifications
+    }
+
+    pub fn read_notifications(&self) -> &[ReadIndexNotification] {
+        &self.read_notifications
     }
 
     pub fn tick_all(&mut self) {
@@ -375,6 +389,39 @@ impl Cluster {
             .map(|notification| notification.result.clone())
     }
 
+    pub fn request_read_index(&mut self, read_id: u64) -> Option<ReadIndexResult> {
+        let leader = self.stable_leader()?;
+
+        self.request_read_index_to(leader, read_id)
+    }
+
+    pub fn request_read_index_to(
+        &mut self,
+        node_id: NodeId,
+        read_id: u64,
+    ) -> Option<ReadIndexResult> {
+        self.submit_read_index_to(node_id, read_id)?;
+        self.deliver_all();
+        self.read_index_result(read_id)
+    }
+
+    pub fn submit_read_index_to(&mut self, node_id: NodeId, read_id: u64) -> Option<()> {
+        let node = self.nodes.get_mut(&node_id)?;
+        let actions = node.step(Message::ReadIndexReq { id: read_id });
+        self.record_observed_terms();
+        self.dispatch_actions(node_id, actions);
+        self.assert_step_invariants();
+        Some(())
+    }
+
+    pub fn read_index_result(&self, read_id: u64) -> Option<ReadIndexResult> {
+        self.read_notifications
+            .iter()
+            .rev()
+            .find(|notification| notification.read_id == read_id)
+            .map(|notification| notification.result.clone())
+    }
+
     pub fn wait_for_committed_command_count(
         &mut self,
         expected_command_count: usize,
@@ -561,6 +608,13 @@ impl Cluster {
                     self.notifications.push(ProposalNotification {
                         node_id: from,
                         proposal_id: id,
+                        result,
+                    });
+                }
+                Action::NotifyReadIndex { id, result } => {
+                    self.read_notifications.push(ReadIndexNotification {
+                        node_id: from,
+                        read_id: id,
                         result,
                     });
                 }
