@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use raft_core::{EntryKind, LogEntry, LogIndex};
 use std::collections::BTreeMap;
 
 pub type ClientId = u64;
@@ -47,6 +48,18 @@ pub enum KvError {
         client_id: ClientId,
         sequence: Sequence,
         last_sequence: Sequence,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KvRecoveryError {
+    Codec {
+        log_index: LogIndex,
+        error: KvCodecError,
+    },
+    Apply {
+        log_index: LogIndex,
+        error: KvError,
     },
 }
 
@@ -122,6 +135,41 @@ impl KvStateMachine {
             },
         );
         Ok(result)
+    }
+
+    pub fn recover_from_committed_log(
+        log: &[LogEntry],
+        commit_index: LogIndex,
+    ) -> Result<Self, KvRecoveryError> {
+        let mut state_machine = Self::new();
+
+        state_machine.replay_committed_log(log, commit_index)?;
+
+        Ok(state_machine)
+    }
+
+    pub fn replay_committed_log(
+        &mut self,
+        log: &[LogEntry],
+        commit_index: LogIndex,
+    ) -> Result<(), KvRecoveryError> {
+        for entry in log.iter().filter(|entry| entry.index <= commit_index) {
+            let EntryKind::Command(data) = &entry.kind else {
+                continue;
+            };
+            let command = decode_command(data).map_err(|error| KvRecoveryError::Codec {
+                log_index: entry.index,
+                error,
+            })?;
+
+            self.apply(command)
+                .map_err(|error| KvRecoveryError::Apply {
+                    log_index: entry.index,
+                    error,
+                })?;
+        }
+
+        Ok(())
     }
 }
 
@@ -429,5 +477,79 @@ mod tests {
         encoded[0] = b'X';
 
         assert_eq!(decode_command(&encoded), Err(KvCodecError::BadMagic));
+    }
+
+    #[test]
+    fn recovery_replays_only_committed_commands() {
+        let committed = KvCommand {
+            client_id: 1,
+            sequence: 1,
+            op: KvOp::Put {
+                key: "k".to_owned(),
+                value: b"committed".to_vec(),
+            },
+        };
+        let uncommitted = KvCommand {
+            client_id: 2,
+            sequence: 1,
+            op: KvOp::Put {
+                key: "k".to_owned(),
+                value: b"uncommitted".to_vec(),
+            },
+        };
+        let log = vec![
+            LogEntry {
+                index: 1,
+                term: 1,
+                kind: EntryKind::Noop,
+            },
+            LogEntry {
+                index: 2,
+                term: 1,
+                kind: EntryKind::Command(encode_command(&committed)),
+            },
+            LogEntry {
+                index: 3,
+                term: 1,
+                kind: EntryKind::Command(encode_command(&uncommitted)),
+            },
+        ];
+
+        let state_machine = KvStateMachine::recover_from_committed_log(&log, 2)
+            .expect("committed log should replay");
+
+        assert_eq!(state_machine.get("k"), Some(&b"committed"[..]));
+    }
+
+    #[test]
+    fn recovery_rebuilds_dedup_table_from_committed_commands() {
+        let command = KvCommand {
+            client_id: 7,
+            sequence: 1,
+            op: KvOp::Put {
+                key: "idempotent".to_owned(),
+                value: b"first".to_vec(),
+            },
+        };
+        let log = vec![LogEntry {
+            index: 1,
+            term: 1,
+            kind: EntryKind::Command(encode_command(&command)),
+        }];
+        let mut state_machine = KvStateMachine::recover_from_committed_log(&log, 1)
+            .expect("committed log should replay");
+        let duplicate = KvCommand {
+            client_id: 7,
+            sequence: 1,
+            op: KvOp::Put {
+                key: "idempotent".to_owned(),
+                value: b"second".to_vec(),
+            },
+        };
+
+        let duplicate_result = state_machine.apply(duplicate);
+
+        assert_eq!(duplicate_result, Ok(KvResult::PreviousValue(None)));
+        assert_eq!(state_machine.get("idempotent"), Some(&b"first"[..]));
     }
 }

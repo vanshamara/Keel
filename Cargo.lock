@@ -24,6 +24,7 @@ version = "0.1.0"
 dependencies = [
  "raft-client",
  "raft-core",
+ "raft-storage",
  "raft-testutil",
 ]
 

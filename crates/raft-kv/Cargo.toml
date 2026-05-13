@@ -6,8 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+raft-core = { path = "../raft-core" }
 
 [dev-dependencies]
 raft-client = { path = "../raft-client" }
-raft-core = { path = "../raft-core" }
+raft-storage = { path = "../raft-storage" }
 raft-testutil = { path = "../raft-testutil" }
