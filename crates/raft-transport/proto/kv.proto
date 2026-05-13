@@ -1,0 +1,76 @@
+syntax = "proto3";
+
+package keel.kv.v1;
+
+service Kv {
+  rpc Command(KvCommandRequest) returns (KvCommandResponse);
+  rpc ReadIndexGet(ReadIndexGetRequest) returns (ReadIndexGetResponse);
+}
+
+message KvCommandRequest {
+  uint64 client_id = 1;
+  uint64 sequence = 2;
+  KvOp op = 3;
+}
+
+message KvCommandResponse {
+  oneof result {
+    KvValue value = 1;
+    KvNotLeader not_leader = 2;
+    KvStaleSequence stale_sequence = 3;
+  }
+}
+
+message ReadIndexGetRequest {
+  string key = 1;
+  uint64 read_id = 2;
+}
+
+message ReadIndexGetResponse {
+  oneof result {
+    KvValue value = 1;
+    KvNotLeader not_leader = 2;
+  }
+}
+
+message KvOp {
+  oneof op {
+    KvGet get = 1;
+    KvPut put = 2;
+    KvDelete delete = 3;
+    KvCompareAndSwap compare_and_swap = 4;
+  }
+}
+
+message KvGet {
+  string key = 1;
+}
+
+message KvPut {
+  string key = 1;
+  bytes value = 2;
+}
+
+message KvDelete {
+  string key = 1;
+}
+
+message KvCompareAndSwap {
+  string key = 1;
+  optional bytes expected = 2;
+  bytes value = 3;
+}
+
+message KvValue {
+  optional bytes value = 1;
+}
+
+message KvNotLeader {
+  optional uint64 leader_id = 1;
+}
+
+message KvStaleSequence {
+  uint64 client_id = 1;
+  uint64 sequence = 2;
+  uint64 last_sequence = 3;
+}
