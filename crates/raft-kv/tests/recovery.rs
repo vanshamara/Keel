@@ -1,4 +1,6 @@
-use raft_core::{Action, Config, Message, Node, ProposalResult};
+use raft_core::{
+    Action, Config, LogIndex, Message, Node, ProposalResult, Snapshot, SnapshotMetadata, Term,
+};
 use raft_kv::{decode_command, encode_command, KvCommand, KvOp, KvResult, KvStateMachine};
 use raft_storage::raft::RaftStorage;
 use std::path::{Path, PathBuf};
@@ -165,6 +167,150 @@ fn restarted_node_accepts_new_writes_after_recovering_kv_state() {
     remove_test_file(&path);
 }
 
+#[test]
+fn restart_recovers_kv_from_snapshot_and_committed_log_suffix() {
+    let wal_path = test_path("kv_snapshot_restart");
+    let snapshot_directory = test_directory("kv_snapshot_restart");
+    let config = single_node_config();
+    let mut storage = RaftStorage::open_with_snapshot_dir(&wal_path, &snapshot_directory)
+        .expect("storage should open");
+    let mut node = Node::new(config.clone());
+    let mut state_machine = KvStateMachine::new();
+
+    let election_actions = node.tick();
+    persist_and_apply(&election_actions, &mut storage, &mut state_machine);
+
+    let first_command = put_command(99, 1, b"one");
+    let first_actions = node.step(Message::Propose {
+        id: 1,
+        data: encode_command(&first_command),
+    });
+    persist_and_apply(&first_actions, &mut storage, &mut state_machine);
+    assert_committed(&first_actions, 1);
+
+    let second_command = put_command(99, 2, b"two");
+    let second_actions = node.step(Message::Propose {
+        id: 2,
+        data: encode_command(&second_command),
+    });
+    persist_and_apply(&second_actions, &mut storage, &mut state_machine);
+    assert_committed(&second_actions, 2);
+    assert_eq!(state_machine.get("counter"), Some(&b"two"[..]));
+
+    let snapshot_only_command = KvCommand {
+        client_id: 100,
+        sequence: 1,
+        op: KvOp::Put {
+            key: "marker".to_owned(),
+            value: b"snapshot".to_vec(),
+        },
+    };
+    let snapshot_only_actions = node.step(Message::Propose {
+        id: 3,
+        data: encode_command(&snapshot_only_command),
+    });
+    persist_and_apply(&snapshot_only_actions, &mut storage, &mut state_machine);
+    assert_committed(&snapshot_only_actions, 3);
+    assert_eq!(state_machine.get("marker"), Some(&b"snapshot"[..]));
+
+    let snapshot_index = node.commit_index();
+    let snapshot = Snapshot::new(
+        SnapshotMetadata {
+            last_included_index: snapshot_index,
+            last_included_term: term_for_index(&node, snapshot_index),
+        },
+        state_machine.snapshot(),
+    );
+    let compact_actions = node
+        .compact_log(snapshot)
+        .expect("snapshot should compact applied log prefix");
+    persist_and_apply(&compact_actions, &mut storage, &mut state_machine);
+
+    let third_command = put_command(99, 3, b"three");
+    let third_actions = node.step(Message::Propose {
+        id: 4,
+        data: encode_command(&third_command),
+    });
+    persist_and_apply(&third_actions, &mut storage, &mut state_machine);
+    assert_committed(&third_actions, 4);
+    storage.sync().expect("storage should sync");
+
+    drop(storage);
+    drop(node);
+    drop(state_machine);
+
+    let mut reopened = RaftStorage::open_with_snapshot_dir(&wal_path, &snapshot_directory)
+        .expect("storage should reopen");
+    let recovered = reopened.recovered();
+    let recovered_snapshot = recovered
+        .snapshot
+        .as_ref()
+        .expect("snapshot should recover");
+
+    assert_eq!(
+        recovered_snapshot.metadata.last_included_index,
+        snapshot_index
+    );
+    assert_eq!(recovered.log.len(), 1);
+    assert_eq!(recovered.log[0].index, snapshot_index + 1);
+
+    let mut restored_node = Node::restore_with_snapshot(
+        config,
+        recovered.hard_state.clone(),
+        recovered.snapshot.clone(),
+        recovered.log.clone(),
+    )
+    .expect("node should restore from snapshot and suffix");
+    let mut recovered_state_machine = KvStateMachine::recover_from_snapshot_and_committed_log(
+        recovered.snapshot.as_ref(),
+        &recovered.log,
+        recovered.hard_state.commit_index,
+    )
+    .expect("KV state should recover from snapshot and suffix");
+
+    assert_eq!(recovered_state_machine.get("counter"), Some(&b"three"[..]));
+    assert_eq!(
+        recovered_state_machine.get("marker"),
+        Some(&b"snapshot"[..])
+    );
+
+    let duplicate_snapshot_only_result = recovered_state_machine.apply(snapshot_only_command);
+    assert_eq!(
+        duplicate_snapshot_only_result,
+        Ok(KvResult::PreviousValue(None))
+    );
+    assert_eq!(recovered_state_machine.get("counter"), Some(&b"three"[..]));
+    assert_eq!(
+        recovered_state_machine.get("marker"),
+        Some(&b"snapshot"[..])
+    );
+
+    let restart_election_actions = restored_node.tick();
+    persist_and_apply(
+        &restart_election_actions,
+        &mut reopened,
+        &mut recovered_state_machine,
+    );
+
+    let fourth_command = put_command(99, 4, b"four");
+    let fourth_actions = restored_node.step(Message::Propose {
+        id: 5,
+        data: encode_command(&fourth_command),
+    });
+    let fourth_results =
+        persist_and_apply(&fourth_actions, &mut reopened, &mut recovered_state_machine);
+
+    assert_committed(&fourth_actions, 5);
+    assert_eq!(
+        fourth_results,
+        vec![Ok(KvResult::PreviousValue(Some(b"three".to_vec())))]
+    );
+    assert_eq!(recovered_state_machine.get("counter"), Some(&b"four"[..]));
+
+    remove_test_file(&wal_path);
+    remove_test_directory(&snapshot_directory);
+}
+
 fn single_node_config() -> Config {
     let mut config = Config::new(1, vec![1]);
 
@@ -172,6 +318,31 @@ fn single_node_config() -> Config {
     config.election_timeout_jitter_ticks = 1;
 
     config
+}
+
+fn put_command(client_id: u64, sequence: u64, value: &[u8]) -> KvCommand {
+    KvCommand {
+        client_id,
+        sequence,
+        op: KvOp::Put {
+            key: "counter".to_owned(),
+            value: value.to_vec(),
+        },
+    }
+}
+
+fn term_for_index(node: &Node, index: LogIndex) -> Term {
+    if let Some(snapshot) = node.snapshot() {
+        if snapshot.metadata.last_included_index == index {
+            return snapshot.metadata.last_included_term;
+        }
+    }
+
+    node.log()
+        .iter()
+        .find(|entry| entry.index == index)
+        .map(|entry| entry.term)
+        .expect("snapshot index should exist in log")
 }
 
 fn persist_and_apply(
@@ -223,6 +394,20 @@ fn test_path(test_name: &str) -> PathBuf {
     std::env::temp_dir().join(file_name)
 }
 
+fn test_directory(test_name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock should be after Unix epoch")
+        .as_nanos();
+    let directory_name = format!("keel-kv-{test_name}-{}-{nanos}", std::process::id());
+
+    std::env::temp_dir().join(directory_name)
+}
+
 fn remove_test_file(path: &Path) {
     let _ = std::fs::remove_file(path);
+}
+
+fn remove_test_directory(path: &Path) {
+    let _ = std::fs::remove_dir_all(path);
 }

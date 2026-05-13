@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use raft_core::{EntryKind, LogEntry, LogIndex};
+use raft_core::{EntryKind, LogEntry, LogIndex, Snapshot};
 use std::collections::BTreeMap;
 
 pub type ClientId = u64;
@@ -53,6 +53,9 @@ pub enum KvError {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum KvRecoveryError {
+    Snapshot {
+        error: KvSnapshotError,
+    },
     Codec {
         log_index: LogIndex,
         error: KvCodecError,
@@ -153,7 +156,19 @@ impl KvStateMachine {
         log: &[LogEntry],
         commit_index: LogIndex,
     ) -> Result<Self, KvRecoveryError> {
-        let mut state_machine = Self::new();
+        Self::recover_from_snapshot_and_committed_log(None, log, commit_index)
+    }
+
+    pub fn recover_from_snapshot_and_committed_log(
+        snapshot: Option<&Snapshot>,
+        log: &[LogEntry],
+        commit_index: LogIndex,
+    ) -> Result<Self, KvRecoveryError> {
+        let mut state_machine = match snapshot {
+            Some(snapshot) => Self::restore_snapshot(&snapshot.data)
+                .map_err(|error| KvRecoveryError::Snapshot { error })?,
+            None => Self::new(),
+        };
 
         state_machine.replay_committed_log(log, commit_index)?;
 
