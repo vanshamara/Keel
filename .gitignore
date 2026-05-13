@@ -1,0 +1,30 @@
+/target/
+/docs/
+**/*.rs.bk
+
+# OS/editor noise
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Local env/config
+.env
+.env.*
+!.env.example
+
+# Runtime/test artifacts
+*.log
+history.json
+history-*.json
+*.svg
+*.profraw
+flamegraph.svg
+criterion/
+
+# Local scratch data
+/tmp/
+/data/
+/snapshots/
+/wal/
