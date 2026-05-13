@@ -647,37 +647,30 @@ fn assert_log_matching_between(
     right_node_id: NodeId,
     right_node: &Node,
 ) {
-    for left_entry in left_node.log() {
-        let matching_right_entry = right_node
-            .log()
-            .iter()
-            .find(|right_entry| right_entry.index == left_entry.index);
+    let shared_len = left_node.log().len().min(right_node.log().len());
+    let mut prefixes_match = true;
 
-        let Some(right_entry) = matching_right_entry else {
-            continue;
-        };
+    for entry_position in 0..shared_len {
+        let left_entry = &left_node.log()[entry_position];
+        let right_entry = &right_node.log()[entry_position];
 
-        if left_entry.term != right_entry.term {
-            continue;
+        if left_entry.term == right_entry.term {
+            assert!(
+                prefixes_match,
+                "nodes {left_node_id} and {right_node_id} violate log matching before index {}",
+                left_entry.index
+            );
+            assert_eq!(
+                left_entry, right_entry,
+                "nodes {left_node_id} and {right_node_id} have different entries at index {} term {}",
+                left_entry.index, left_entry.term
+            );
         }
 
-        let left_prefix = log_prefix_through(left_node, left_entry.index);
-        let right_prefix = log_prefix_through(right_node, right_entry.index);
-
-        assert_eq!(
-            left_prefix, right_prefix,
-            "nodes {left_node_id} and {right_node_id} violate log matching at index {} term {}",
-            left_entry.index, left_entry.term
-        );
+        if left_entry != right_entry {
+            prefixes_match = false;
+        }
     }
-}
-
-fn log_prefix_through(node: &Node, last_index: u64) -> Vec<LogEntry> {
-    node.log()
-        .iter()
-        .filter(|entry| entry.index <= last_index)
-        .cloned()
-        .collect()
 }
 
 #[cfg(test)]

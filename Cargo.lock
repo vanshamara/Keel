@@ -21,6 +21,11 @@ version = "0.1.0"
 [[package]]
 name = "raft-kv"
 version = "0.1.0"
+dependencies = [
+ "raft-client",
+ "raft-core",
+ "raft-testutil",
+]
 
 [[package]]
 name = "raft-storage"

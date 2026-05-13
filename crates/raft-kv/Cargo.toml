@@ -7,3 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 
+[dev-dependencies]
+raft-client = { path = "../raft-client" }
+raft-core = { path = "../raft-core" }
+raft-testutil = { path = "../raft-testutil" }

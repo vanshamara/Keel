@@ -51,6 +51,17 @@ pub enum KvError {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KvCodecError {
+    TooShort,
+    BadMagic,
+    UnknownOperation(u8),
+    UnknownOption(u8),
+    LengthOverflow,
+    InvalidUtf8,
+    TrailingBytes,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct DedupRecord {
     sequence: Sequence,
     result: KvResult,
@@ -114,6 +125,187 @@ impl KvStateMachine {
     }
 }
 
+pub fn encode_command(command: &KvCommand) -> Vec<u8> {
+    let mut output = Vec::new();
+
+    output.extend_from_slice(b"KV01");
+    write_u64(&mut output, command.client_id);
+    write_u64(&mut output, command.sequence);
+
+    match &command.op {
+        KvOp::Get { key } => {
+            output.push(1);
+            write_string(&mut output, key);
+        }
+        KvOp::Put { key, value } => {
+            output.push(2);
+            write_string(&mut output, key);
+            write_bytes(&mut output, value);
+        }
+        KvOp::Delete { key } => {
+            output.push(3);
+            write_string(&mut output, key);
+        }
+        KvOp::CompareAndSwap {
+            key,
+            expected,
+            value,
+        } => {
+            output.push(4);
+            write_string(&mut output, key);
+            write_optional_bytes(&mut output, expected);
+            write_bytes(&mut output, value);
+        }
+    }
+
+    output
+}
+
+pub fn decode_command(input: &[u8]) -> Result<KvCommand, KvCodecError> {
+    let mut reader = CommandReader::new(input);
+
+    reader.expect_magic()?;
+    let client_id = reader.read_u64()?;
+    let sequence = reader.read_u64()?;
+    let operation_tag = reader.read_u8()?;
+
+    let op = match operation_tag {
+        1 => KvOp::Get {
+            key: reader.read_string()?,
+        },
+        2 => KvOp::Put {
+            key: reader.read_string()?,
+            value: reader.read_bytes()?,
+        },
+        3 => KvOp::Delete {
+            key: reader.read_string()?,
+        },
+        4 => KvOp::CompareAndSwap {
+            key: reader.read_string()?,
+            expected: reader.read_optional_bytes()?,
+            value: reader.read_bytes()?,
+        },
+        unknown_operation => return Err(KvCodecError::UnknownOperation(unknown_operation)),
+    };
+
+    reader.expect_end()?;
+
+    Ok(KvCommand {
+        client_id,
+        sequence,
+        op,
+    })
+}
+
+fn write_u64(output: &mut Vec<u8>, value: u64) {
+    output.extend_from_slice(&value.to_be_bytes());
+}
+
+fn write_string(output: &mut Vec<u8>, value: &str) {
+    write_bytes(output, value.as_bytes());
+}
+
+fn write_bytes(output: &mut Vec<u8>, value: &[u8]) {
+    write_u64(output, value.len() as u64);
+    output.extend_from_slice(value);
+}
+
+fn write_optional_bytes(output: &mut Vec<u8>, value: &Option<Vec<u8>>) {
+    match value {
+        Some(bytes) => {
+            output.push(1);
+            write_bytes(output, bytes);
+        }
+        None => {
+            output.push(0);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CommandReader<'a> {
+    input: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> CommandReader<'a> {
+    fn new(input: &'a [u8]) -> Self {
+        Self { input, offset: 0 }
+    }
+
+    fn expect_magic(&mut self) -> Result<(), KvCodecError> {
+        let magic = self.read_exact(4)?;
+
+        if magic == b"KV01" {
+            Ok(())
+        } else {
+            Err(KvCodecError::BadMagic)
+        }
+    }
+
+    fn expect_end(&self) -> Result<(), KvCodecError> {
+        if self.offset == self.input.len() {
+            Ok(())
+        } else {
+            Err(KvCodecError::TrailingBytes)
+        }
+    }
+
+    fn read_u8(&mut self) -> Result<u8, KvCodecError> {
+        let bytes = self.read_exact(1)?;
+
+        Ok(bytes[0])
+    }
+
+    fn read_u64(&mut self) -> Result<u64, KvCodecError> {
+        let bytes = self.read_exact(8)?;
+        let mut value = [0u8; 8];
+        value.copy_from_slice(bytes);
+
+        Ok(u64::from_be_bytes(value))
+    }
+
+    fn read_string(&mut self) -> Result<String, KvCodecError> {
+        let bytes = self.read_bytes()?;
+
+        String::from_utf8(bytes).map_err(|_| KvCodecError::InvalidUtf8)
+    }
+
+    fn read_optional_bytes(&mut self) -> Result<Option<Vec<u8>>, KvCodecError> {
+        let option_tag = self.read_u8()?;
+
+        match option_tag {
+            0 => Ok(None),
+            1 => Ok(Some(self.read_bytes()?)),
+            unknown_option => Err(KvCodecError::UnknownOption(unknown_option)),
+        }
+    }
+
+    fn read_bytes(&mut self) -> Result<Vec<u8>, KvCodecError> {
+        let length = self.read_u64()?;
+        let length = usize::try_from(length).map_err(|_| KvCodecError::LengthOverflow)?;
+        let bytes = self.read_exact(length)?;
+
+        Ok(bytes.to_vec())
+    }
+
+    fn read_exact(&mut self, length: usize) -> Result<&'a [u8], KvCodecError> {
+        let end = self
+            .offset
+            .checked_add(length)
+            .ok_or(KvCodecError::LengthOverflow)?;
+
+        if end > self.input.len() {
+            return Err(KvCodecError::TooShort);
+        }
+
+        let bytes = &self.input[self.offset..end];
+        self.offset = end;
+
+        Ok(bytes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,5 +361,73 @@ mod tests {
             })
         );
         assert_eq!(kv.get("k"), Some(&b"new"[..]));
+    }
+
+    #[test]
+    fn command_codec_round_trips_all_operations() {
+        let commands = vec![
+            KvCommand {
+                client_id: 1,
+                sequence: 1,
+                op: KvOp::Get {
+                    key: "a".to_owned(),
+                },
+            },
+            KvCommand {
+                client_id: 1,
+                sequence: 2,
+                op: KvOp::Put {
+                    key: "a".to_owned(),
+                    value: b"value".to_vec(),
+                },
+            },
+            KvCommand {
+                client_id: 1,
+                sequence: 3,
+                op: KvOp::Delete {
+                    key: "a".to_owned(),
+                },
+            },
+            KvCommand {
+                client_id: 1,
+                sequence: 4,
+                op: KvOp::CompareAndSwap {
+                    key: "a".to_owned(),
+                    expected: Some(b"old".to_vec()),
+                    value: b"new".to_vec(),
+                },
+            },
+            KvCommand {
+                client_id: 1,
+                sequence: 5,
+                op: KvOp::CompareAndSwap {
+                    key: "missing".to_owned(),
+                    expected: None,
+                    value: b"created".to_vec(),
+                },
+            },
+        ];
+
+        for command in commands {
+            let encoded = encode_command(&command);
+            let decoded = decode_command(&encoded);
+
+            assert_eq!(decoded, Ok(command));
+        }
+    }
+
+    #[test]
+    fn command_codec_rejects_bad_magic() {
+        let command = KvCommand {
+            client_id: 1,
+            sequence: 1,
+            op: KvOp::Get {
+                key: "a".to_owned(),
+            },
+        };
+        let mut encoded = encode_command(&command);
+        encoded[0] = b'X';
+
+        assert_eq!(decode_command(&encoded), Err(KvCodecError::BadMagic));
     }
 }
