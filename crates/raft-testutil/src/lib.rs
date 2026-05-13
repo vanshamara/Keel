@@ -301,14 +301,20 @@ mod tests {
         cluster.run_ticks(20);
 
         assert_eq!(
-            cluster.node(follower).expect("follower exists").current_term(),
+            cluster
+                .node(follower)
+                .expect("follower exists")
+                .current_term(),
             term_before
         );
 
         cluster.heal();
         cluster.run_ticks(3);
 
-        assert_eq!(cluster.node(leader).expect("leader exists").role(), Role::Leader);
+        assert_eq!(
+            cluster.node(leader).expect("leader exists").role(),
+            Role::Leader
+        );
         assert_eq!(
             cluster.node(leader).expect("leader exists").current_term(),
             term_before

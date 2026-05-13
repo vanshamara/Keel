@@ -25,10 +25,7 @@ pub trait Model {
     fn step(&self, state: &Self::State, input: &Self::Input) -> (Self::State, Self::Output);
 }
 
-pub fn brute_force_check<M>(
-    model: &M,
-    history: &[Operation<M::Input, M::Output>],
-) -> Verdict
+pub fn brute_force_check<M>(model: &M, history: &[Operation<M::Input, M::Output>]) -> Verdict
 where
     M: Model,
 {
@@ -132,7 +129,10 @@ mod tests {
             },
         ];
 
-        assert_eq!(brute_force_check(&Register, &history), Verdict::Linearizable);
+        assert_eq!(
+            brute_force_check(&Register, &history),
+            Verdict::Linearizable
+        );
     }
 
     #[test]

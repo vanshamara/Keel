@@ -127,13 +127,29 @@ pub enum ProposalResult {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Action {
-    SendMessage { to: NodeId, msg: Message },
-    PersistHardState { hard_state: HardState },
-    AppendLog { entries: Vec<LogEntry> },
-    TruncateLog { from: LogIndex },
-    ApplyEntry { entry: LogEntry },
-    ResetElectionTimer { timeout_ticks: u64 },
-    NotifyProposal { id: ProposalId, result: ProposalResult },
+    SendMessage {
+        to: NodeId,
+        msg: Message,
+    },
+    PersistHardState {
+        hard_state: HardState,
+    },
+    AppendLog {
+        entries: Vec<LogEntry>,
+    },
+    TruncateLog {
+        from: LogIndex,
+    },
+    ApplyEntry {
+        entry: LogEntry,
+    },
+    ResetElectionTimer {
+        timeout_ticks: u64,
+    },
+    NotifyProposal {
+        id: ProposalId,
+        result: ProposalResult,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -599,7 +615,8 @@ impl Node {
             self.next_index.insert(voter, next);
             self.match_index.insert(voter, 0);
         }
-        self.match_index.insert(self.config.id, self.last_log_index());
+        self.match_index
+            .insert(self.config.id, self.last_log_index());
 
         self.append_local_entry(EntryKind::Noop, None, actions);
         self.broadcast_append(actions);
@@ -634,7 +651,10 @@ impl Node {
         self.log.push(entry.clone());
         self.match_index.insert(self.config.id, entry.index);
         if let Some(id) = proposal_id {
-            self.pending_proposals.entry(entry.index).or_default().push(id);
+            self.pending_proposals
+                .entry(entry.index)
+                .or_default()
+                .push(id);
         }
         actions.push(Action::AppendLog {
             entries: vec![entry],

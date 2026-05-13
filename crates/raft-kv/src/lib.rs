@@ -14,9 +14,16 @@ pub struct KvCommand {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum KvOp {
-    Get { key: String },
-    Put { key: String, value: Vec<u8> },
-    Delete { key: String },
+    Get {
+        key: String,
+    },
+    Put {
+        key: String,
+        value: Vec<u8>,
+    },
+    Delete {
+        key: String,
+    },
     CompareAndSwap {
         key: String,
         expected: Option<Vec<u8>>,
@@ -164,4 +171,3 @@ mod tests {
         assert_eq!(kv.get("k"), Some(&b"new"[..]));
     }
 }
-

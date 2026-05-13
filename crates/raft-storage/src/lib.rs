@@ -30,4 +30,3 @@ mod tests {
         assert!(roadmap.snapshot_blobs);
     }
 }
-

@@ -39,4 +39,3 @@ mod tests {
         assert_eq!(config.peer_ids(), vec![1, 2]);
     }
 }
-
