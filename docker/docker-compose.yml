@@ -1,0 +1,146 @@
+# Five-node Keel Raft KV cluster.
+#
+# Run from the repository root with:
+#   docker compose -f docker/docker-compose.yml up -d --build
+#
+# Each container listens on its own internal port (5001..5005) and exposes the
+# same port on the host, so `raftkvctl --peers docker/peers-host.toml ...` can
+# reach the cluster from outside the Compose network. The peers.toml mounted
+# inside the containers uses the Docker service hostnames.
+
+services:
+  keel-node1:
+    image: keel-raftkv:latest
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: keel-node1
+    hostname: keel-node1
+    networks:
+      - keel-net
+    volumes:
+      - keel-node1-data:/data
+      - ./peers.toml:/etc/keel/peers.toml:ro
+    command:
+      - --id
+      - "1"
+      - --peers
+      - /etc/keel/peers.toml
+      - --data-dir
+      - /data
+      - --listen
+      - 0.0.0.0:5001
+    ports:
+      - "5001:5001"
+    restart: unless-stopped
+
+  keel-node2:
+    image: keel-raftkv:latest
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: keel-node2
+    hostname: keel-node2
+    networks:
+      - keel-net
+    volumes:
+      - keel-node2-data:/data
+      - ./peers.toml:/etc/keel/peers.toml:ro
+    command:
+      - --id
+      - "2"
+      - --peers
+      - /etc/keel/peers.toml
+      - --data-dir
+      - /data
+      - --listen
+      - 0.0.0.0:5002
+    ports:
+      - "5002:5002"
+    restart: unless-stopped
+
+  keel-node3:
+    image: keel-raftkv:latest
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: keel-node3
+    hostname: keel-node3
+    networks:
+      - keel-net
+    volumes:
+      - keel-node3-data:/data
+      - ./peers.toml:/etc/keel/peers.toml:ro
+    command:
+      - --id
+      - "3"
+      - --peers
+      - /etc/keel/peers.toml
+      - --data-dir
+      - /data
+      - --listen
+      - 0.0.0.0:5003
+    ports:
+      - "5003:5003"
+    restart: unless-stopped
+
+  keel-node4:
+    image: keel-raftkv:latest
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: keel-node4
+    hostname: keel-node4
+    networks:
+      - keel-net
+    volumes:
+      - keel-node4-data:/data
+      - ./peers.toml:/etc/keel/peers.toml:ro
+    command:
+      - --id
+      - "4"
+      - --peers
+      - /etc/keel/peers.toml
+      - --data-dir
+      - /data
+      - --listen
+      - 0.0.0.0:5004
+    ports:
+      - "5004:5004"
+    restart: unless-stopped
+
+  keel-node5:
+    image: keel-raftkv:latest
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: keel-node5
+    hostname: keel-node5
+    networks:
+      - keel-net
+    volumes:
+      - keel-node5-data:/data
+      - ./peers.toml:/etc/keel/peers.toml:ro
+    command:
+      - --id
+      - "5"
+      - --peers
+      - /etc/keel/peers.toml
+      - --data-dir
+      - /data
+      - --listen
+      - 0.0.0.0:5005
+    ports:
+      - "5005:5005"
+    restart: unless-stopped
+
+volumes:
+  keel-node1-data: {}
+  keel-node2-data: {}
+  keel-node3-data: {}
+  keel-node4-data: {}
+  keel-node5-data: {}
+
+networks:
+  keel-net:
+    driver: bridge

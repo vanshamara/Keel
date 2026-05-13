@@ -1,0 +1,26 @@
+# Static cluster bootstrap for the Keel five-node Docker Compose cluster.
+#
+# The `uri` values use the internal Docker service hostnames, so this file is
+# mounted into each container at /etc/keel/peers.toml. To dial the cluster
+# from outside the Compose network (for example with `raftkvctl` on the host),
+# use docker/peers-host.toml instead.
+
+[[peer]]
+id = 1
+uri = "http://keel-node1:5001"
+
+[[peer]]
+id = 2
+uri = "http://keel-node2:5002"
+
+[[peer]]
+id = 3
+uri = "http://keel-node3:5003"
+
+[[peer]]
+id = 4
+uri = "http://keel-node4:5004"
+
+[[peer]]
+id = 5
+uri = "http://keel-node5:5005"

@@ -1,0 +1,27 @@
+# Cluster bootstrap for clients running on the Docker host machine.
+#
+# Each peer is reachable via the port forward declared in
+# docker/docker-compose.yml, so this file is intended for `raftkvctl` runs
+# from the host (e.g. `raftkvctl --peers docker/peers-host.toml get foo`).
+# Containers themselves consume docker/peers.toml, which uses Docker service
+# hostnames instead.
+
+[[peer]]
+id = 1
+uri = "http://127.0.0.1:5001"
+
+[[peer]]
+id = 2
+uri = "http://127.0.0.1:5002"
+
+[[peer]]
+id = 3
+uri = "http://127.0.0.1:5003"
+
+[[peer]]
+id = 4
+uri = "http://127.0.0.1:5004"
+
+[[peer]]
+id = 5
+uri = "http://127.0.0.1:5005"
