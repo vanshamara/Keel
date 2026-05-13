@@ -154,12 +154,140 @@ fn leader_change_does_not_lose_committed_kv_writes() {
     cluster.assert_value_on_all_nodes("progress", Some(&10u64.to_be_bytes()));
 }
 
+#[test]
+fn mixed_multi_client_workload_survives_leader_change() {
+    let mut cluster = RaftKvCluster::new(vec![1, 2, 3, 4, 5]);
+    let first_leader = cluster.elect_leader();
+
+    assert_eq!(
+        cluster.submit_next_for_client(
+            10,
+            KvOp::Put {
+                key: "user:1".to_owned(),
+                value: b"alice".to_vec(),
+            },
+        ),
+        Ok(KvResult::PreviousValue(None))
+    );
+    assert_eq!(
+        cluster.submit_next_for_client(
+            20,
+            KvOp::Put {
+                key: "user:2".to_owned(),
+                value: b"bob".to_vec(),
+            },
+        ),
+        Ok(KvResult::PreviousValue(None))
+    );
+    assert_eq!(
+        cluster.submit_next_for_client(
+            30,
+            KvOp::Get {
+                key: "user:1".to_owned(),
+            },
+        ),
+        Ok(KvResult::Value(Some(b"alice".to_vec())))
+    );
+    assert_eq!(
+        cluster.submit_next_for_client(
+            10,
+            KvOp::CompareAndSwap {
+                key: "user:1".to_owned(),
+                expected: Some(b"alice".to_vec()),
+                value: b"alicia".to_vec(),
+            },
+        ),
+        Ok(KvResult::CompareAndSwap {
+            applied: true,
+            previous: Some(b"alice".to_vec())
+        })
+    );
+    assert_eq!(
+        cluster.submit_next_for_client(
+            20,
+            KvOp::Delete {
+                key: "user:2".to_owned(),
+            },
+        ),
+        Ok(KvResult::PreviousValue(Some(b"bob".to_vec())))
+    );
+
+    cluster.isolate_node(first_leader);
+
+    let majority_node_ids = cluster
+        .node_ids()
+        .into_iter()
+        .filter(|node_id| *node_id != first_leader)
+        .collect::<Vec<_>>();
+    let second_leader = cluster
+        .raft
+        .run_until_single_leader_among(&majority_node_ids, 30)
+        .expect("majority side should elect a new leader");
+
+    assert_eq!(
+        cluster.submit_next_for_client_to(
+            30,
+            second_leader,
+            KvOp::Get {
+                key: "user:2".to_owned(),
+            },
+        ),
+        Ok(KvResult::Value(None))
+    );
+    assert_eq!(
+        cluster.submit_next_for_client_to(
+            40,
+            second_leader,
+            KvOp::Put {
+                key: "user:3".to_owned(),
+                value: b"carol".to_vec(),
+            },
+        ),
+        Ok(KvResult::PreviousValue(None))
+    );
+    assert_eq!(
+        cluster.submit_next_for_client_to(
+            10,
+            second_leader,
+            KvOp::CompareAndSwap {
+                key: "user:1".to_owned(),
+                expected: Some(b"alice".to_vec()),
+                value: b"bad".to_vec(),
+            },
+        ),
+        Ok(KvResult::CompareAndSwap {
+            applied: false,
+            previous: Some(b"alicia".to_vec())
+        })
+    );
+    assert_eq!(
+        cluster.submit_next_for_client_to(
+            20,
+            second_leader,
+            KvOp::Put {
+                key: "user:2".to_owned(),
+                value: b"bobby".to_vec(),
+            },
+        ),
+        Ok(KvResult::PreviousValue(None))
+    );
+
+    cluster.heal();
+    cluster.raft.run_ticks(10);
+    cluster.sync_state_machines();
+    cluster.wait_for_applied_commands(9);
+
+    cluster.assert_value_on_all_nodes("user:1", Some(b"alicia"));
+    cluster.assert_value_on_all_nodes("user:2", Some(b"bobby"));
+    cluster.assert_value_on_all_nodes("user:3", Some(b"carol"));
+}
+
 struct RaftKvCluster {
     raft: Cluster,
     state_machines: BTreeMap<NodeId, KvStateMachine>,
     applied_offsets: BTreeMap<NodeId, usize>,
     results: BTreeMap<(NodeId, LogIndex), Result<KvResult, KvError>>,
-    clerk: Clerk,
+    clerks: BTreeMap<u64, Clerk>,
     next_proposal_id: u64,
 }
 
@@ -176,7 +304,7 @@ impl RaftKvCluster {
             state_machines,
             applied_offsets,
             results: BTreeMap::new(),
-            clerk: Clerk::new(1),
+            clerks: BTreeMap::new(),
             next_proposal_id: 1,
         }
     }
@@ -201,7 +329,29 @@ impl RaftKvCluster {
     }
 
     fn submit_next_to(&mut self, node_id: NodeId, op: KvOp) -> Result<KvResult, KvError> {
-        let request_id = self.clerk.next_request();
+        self.submit_next_for_client_to(1, node_id, op)
+    }
+
+    fn submit_next_for_client(&mut self, client_id: u64, op: KvOp) -> Result<KvResult, KvError> {
+        let leader_id = self
+            .raft
+            .stable_leader()
+            .expect("cluster should have one leader");
+
+        self.submit_next_for_client_to(client_id, leader_id, op)
+    }
+
+    fn submit_next_for_client_to(
+        &mut self,
+        client_id: u64,
+        node_id: NodeId,
+        op: KvOp,
+    ) -> Result<KvResult, KvError> {
+        let request_id = self
+            .clerks
+            .entry(client_id)
+            .or_insert_with(|| Clerk::new(client_id))
+            .next_request();
         let command = KvCommand {
             client_id: request_id.client_id,
             sequence: request_id.sequence,
