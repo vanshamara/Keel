@@ -61,6 +61,7 @@ pub enum ClientReadIndexOutcome {
 pub enum KvServiceError {
     MissingPayload,
     Status(Status),
+    Transport(tonic::transport::Error),
 }
 
 impl fmt::Display for KvServiceError {
@@ -70,6 +71,7 @@ impl fmt::Display for KvServiceError {
                 write!(formatter, "client KV request is missing its payload")
             }
             Self::Status(status) => write!(formatter, "{status}"),
+            Self::Transport(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -79,6 +81,12 @@ impl std::error::Error for KvServiceError {}
 impl From<Status> for KvServiceError {
     fn from(status: Status) -> Self {
         Self::Status(status)
+    }
+}
+
+impl From<tonic::transport::Error> for KvServiceError {
+    fn from(error: tonic::transport::Error) -> Self {
+        Self::Transport(error)
     }
 }
 
@@ -287,6 +295,96 @@ fn handler_error_to_status(error: KvServiceError) -> Status {
         KvServiceError::Status(status) => status,
         other => Status::internal(other.to_string()),
     }
+}
+
+/// gRPC client adapter for the `Kv` service.
+///
+/// Mirrors `GrpcPeerClient`: a thin wrapper around the tonic-generated client
+/// that encodes domain types to proto on send and decodes proto to domain on
+/// receive. Higher-level concerns like leader discovery and retry live above
+/// this layer.
+pub struct GrpcKvClient {
+    inner: proto::kv::kv_client::KvClient<tonic::transport::Channel>,
+}
+
+impl GrpcKvClient {
+    pub async fn connect(uri: String) -> Result<Self, KvServiceError> {
+        let inner = proto::kv::kv_client::KvClient::connect(uri).await?;
+
+        Ok(Self { inner })
+    }
+
+    pub async fn send_command(
+        &mut self,
+        command: ClientKvCommand,
+    ) -> Result<ClientKvCommandOutcome, KvServiceError> {
+        let proto_request = proto_request_from_client_command(command);
+        let proto_response = self.inner.command(proto_request).await?.into_inner();
+
+        client_outcome_from_proto_response(proto_response)
+    }
+
+    pub async fn send_read_index_get(
+        &mut self,
+        request: ClientReadIndexGet,
+    ) -> Result<ClientReadIndexOutcome, KvServiceError> {
+        let proto_request = proto::kv::ReadIndexGetRequest {
+            key: request.key,
+            read_id: request.read_id,
+        };
+        let proto_response = self.inner.read_index_get(proto_request).await?.into_inner();
+
+        read_index_outcome_from_proto_response(proto_response)
+    }
+}
+
+/// Decode a wire-level `KvCommandResponse` into the domain outcome.
+///
+/// Returns `MissingPayload` when the server response does not populate the
+/// `result` oneof; that would indicate a protocol violation by the server.
+pub fn client_outcome_from_proto_response(
+    response: proto::kv::KvCommandResponse,
+) -> Result<ClientKvCommandOutcome, KvServiceError> {
+    let result_payload = response.result.ok_or(KvServiceError::MissingPayload)?;
+
+    Ok(match result_payload {
+        proto::kv::kv_command_response::Result::Value(value_payload) => {
+            ClientKvCommandOutcome::Value(value_payload.value)
+        }
+        proto::kv::kv_command_response::Result::NotLeader(not_leader_payload) => {
+            ClientKvCommandOutcome::NotLeader {
+                leader_id: not_leader_payload.leader_id,
+            }
+        }
+        proto::kv::kv_command_response::Result::StaleSequence(stale_payload) => {
+            ClientKvCommandOutcome::StaleSequence {
+                client_id: stale_payload.client_id,
+                sequence: stale_payload.sequence,
+                last_sequence: stale_payload.last_sequence,
+            }
+        }
+    })
+}
+
+/// Decode a wire-level `ReadIndexGetResponse` into the domain outcome.
+///
+/// Returns `MissingPayload` when the server response does not populate the
+/// `result` oneof; that would indicate a protocol violation by the server.
+pub fn read_index_outcome_from_proto_response(
+    response: proto::kv::ReadIndexGetResponse,
+) -> Result<ClientReadIndexOutcome, KvServiceError> {
+    let result_payload = response.result.ok_or(KvServiceError::MissingPayload)?;
+
+    Ok(match result_payload {
+        proto::kv::read_index_get_response::Result::Value(value_payload) => {
+            ClientReadIndexOutcome::Value(value_payload.value)
+        }
+        proto::kv::read_index_get_response::Result::NotLeader(not_leader_payload) => {
+            ClientReadIndexOutcome::NotLeader {
+                leader_id: not_leader_payload.leader_id,
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -584,5 +682,122 @@ mod tests {
 
             assert_eq!(decoded_command, original_command);
         }
+    }
+
+    #[test]
+    fn client_outcome_from_proto_response_decodes_value_payload() {
+        let proto_response = proto::kv::KvCommandResponse {
+            result: Some(proto::kv::kv_command_response::Result::Value(
+                proto::kv::KvValue {
+                    value: Some(b"hello".to_vec()),
+                },
+            )),
+        };
+
+        let decoded_outcome =
+            client_outcome_from_proto_response(proto_response).expect("decoding should succeed");
+
+        assert_eq!(
+            decoded_outcome,
+            ClientKvCommandOutcome::Value(Some(b"hello".to_vec()))
+        );
+    }
+
+    #[test]
+    fn client_outcome_from_proto_response_decodes_not_leader_payload() {
+        let proto_response = proto::kv::KvCommandResponse {
+            result: Some(proto::kv::kv_command_response::Result::NotLeader(
+                proto::kv::KvNotLeader { leader_id: Some(4) },
+            )),
+        };
+
+        let decoded_outcome =
+            client_outcome_from_proto_response(proto_response).expect("decoding should succeed");
+
+        assert_eq!(
+            decoded_outcome,
+            ClientKvCommandOutcome::NotLeader { leader_id: Some(4) }
+        );
+    }
+
+    #[test]
+    fn client_outcome_from_proto_response_decodes_stale_sequence_payload() {
+        let proto_response = proto::kv::KvCommandResponse {
+            result: Some(proto::kv::kv_command_response::Result::StaleSequence(
+                proto::kv::KvStaleSequence {
+                    client_id: 11,
+                    sequence: 2,
+                    last_sequence: 9,
+                },
+            )),
+        };
+
+        let decoded_outcome =
+            client_outcome_from_proto_response(proto_response).expect("decoding should succeed");
+
+        assert_eq!(
+            decoded_outcome,
+            ClientKvCommandOutcome::StaleSequence {
+                client_id: 11,
+                sequence: 2,
+                last_sequence: 9,
+            }
+        );
+    }
+
+    #[test]
+    fn client_outcome_from_proto_response_rejects_missing_payload() {
+        let proto_response = proto::kv::KvCommandResponse { result: None };
+
+        let decode_error = client_outcome_from_proto_response(proto_response)
+            .expect_err("missing payload should fail");
+
+        assert!(matches!(decode_error, KvServiceError::MissingPayload));
+    }
+
+    #[test]
+    fn read_index_outcome_from_proto_response_decodes_value_payload() {
+        let proto_response = proto::kv::ReadIndexGetResponse {
+            result: Some(proto::kv::read_index_get_response::Result::Value(
+                proto::kv::KvValue {
+                    value: Some(b"data".to_vec()),
+                },
+            )),
+        };
+
+        let decoded_outcome = read_index_outcome_from_proto_response(proto_response)
+            .expect("decoding should succeed");
+
+        assert_eq!(
+            decoded_outcome,
+            ClientReadIndexOutcome::Value(Some(b"data".to_vec()))
+        );
+    }
+
+    #[test]
+    fn read_index_outcome_from_proto_response_decodes_not_leader_payload() {
+        let proto_response = proto::kv::ReadIndexGetResponse {
+            result: Some(proto::kv::read_index_get_response::Result::NotLeader(
+                proto::kv::KvNotLeader { leader_id: Some(2) },
+            )),
+        };
+
+        let decoded_outcome = read_index_outcome_from_proto_response(proto_response)
+            .expect("decoding should succeed");
+
+        assert_eq!(
+            decoded_outcome,
+            ClientReadIndexOutcome::NotLeader { leader_id: Some(2) }
+        );
+    }
+
+    #[test]
+    fn read_index_outcome_from_proto_response_rejects_missing_payload() {
+        let proto_response = proto::kv::ReadIndexGetResponse { result: None };
+
+        let decode_error = read_index_outcome_from_proto_response(proto_response)
+            .expect_err("missing payload should fail");
+
+        assert!(matches!(decode_error, KvServiceError::MissingPayload));
     }
 }

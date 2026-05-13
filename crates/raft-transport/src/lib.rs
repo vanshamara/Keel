@@ -11,9 +11,10 @@ mod kv_service;
 
 pub use cluster_config::{load_peers_toml, parse_peers_toml, ClusterConfigError};
 pub use kv_service::{
-    client_command_from_proto, proto_request_from_client_command, ClientKvCommand,
-    ClientKvCommandOutcome, ClientKvOp, ClientReadIndexGet, ClientReadIndexOutcome, GrpcKvService,
-    KvCommandHandler, KvServiceError,
+    client_command_from_proto, client_outcome_from_proto_response,
+    proto_request_from_client_command, read_index_outcome_from_proto_response, ClientKvCommand,
+    ClientKvCommandOutcome, ClientKvOp, ClientReadIndexGet, ClientReadIndexOutcome, GrpcKvClient,
+    GrpcKvService, KvCommandHandler, KvServiceError,
 };
 
 pub mod proto {
