@@ -9,10 +9,15 @@ rust-version.workspace = true
 indexmap = "=2.2.6"
 prost = "0.12"
 raft-core = { path = "../raft-core" }
+serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt", "sync"] }
+toml = "=0.8.19"
 tonic = "0.11"
 
 [build-dependencies]
 protoc-bin-vendored = "3"
 tempfile = "=3.10.1"
 tonic-build = "0.11"
+
+[dev-dependencies]
+tempfile = "=3.10.1"

@@ -6,6 +6,16 @@ use std::sync::Arc;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status};
 
+mod cluster_config;
+mod kv_service;
+
+pub use cluster_config::{load_peers_toml, parse_peers_toml, ClusterConfigError};
+pub use kv_service::{
+    client_command_from_proto, proto_request_from_client_command, ClientKvCommand,
+    ClientKvCommandOutcome, ClientKvOp, ClientReadIndexGet, ClientReadIndexOutcome, GrpcKvService,
+    KvCommandHandler, KvServiceError,
+};
+
 pub mod proto {
     pub const DESCRIPTOR_SET: &[u8] = tonic::include_file_descriptor_set!("keel_descriptor");
 
