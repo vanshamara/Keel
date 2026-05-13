@@ -75,6 +75,18 @@ pub enum KvCodecError {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KvSnapshotError {
+    TooShort,
+    BadMagic,
+    UnknownResult(u8),
+    UnknownOption(u8),
+    UnknownBool(u8),
+    LengthOverflow,
+    InvalidUtf8,
+    TrailingBytes,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct DedupRecord {
     sequence: Sequence,
     result: KvResult,
@@ -170,6 +182,53 @@ impl KvStateMachine {
         }
 
         Ok(())
+    }
+
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut output = Vec::new();
+
+        output.extend_from_slice(b"KVS1");
+        write_u64(&mut output, self.values.len() as u64);
+        for (key, value) in &self.values {
+            write_string(&mut output, key);
+            write_bytes(&mut output, value);
+        }
+
+        write_u64(&mut output, self.dedup.len() as u64);
+        for (client_id, record) in &self.dedup {
+            write_u64(&mut output, *client_id);
+            write_u64(&mut output, record.sequence);
+            write_result(&mut output, &record.result);
+        }
+
+        output
+    }
+
+    pub fn restore_snapshot(input: &[u8]) -> Result<Self, KvSnapshotError> {
+        let mut reader = SnapshotReader::new(input);
+
+        reader.expect_magic()?;
+
+        let value_count = reader.read_len()?;
+        let mut values = BTreeMap::new();
+        for _ in 0..value_count {
+            let key = reader.read_string()?;
+            let value = reader.read_bytes()?;
+            values.insert(key, value);
+        }
+
+        let dedup_count = reader.read_len()?;
+        let mut dedup = BTreeMap::new();
+        for _ in 0..dedup_count {
+            let client_id = reader.read_u64()?;
+            let sequence = reader.read_u64()?;
+            let result = reader.read_result()?;
+            dedup.insert(client_id, DedupRecord { sequence, result });
+        }
+
+        reader.expect_end()?;
+
+        Ok(Self { values, dedup })
     }
 }
 
@@ -270,6 +329,28 @@ fn write_optional_bytes(output: &mut Vec<u8>, value: &Option<Vec<u8>>) {
     }
 }
 
+fn write_result(output: &mut Vec<u8>, result: &KvResult) {
+    match result {
+        KvResult::Value(value) => {
+            output.push(1);
+            write_optional_bytes(output, value);
+        }
+        KvResult::PreviousValue(value) => {
+            output.push(2);
+            write_optional_bytes(output, value);
+        }
+        KvResult::CompareAndSwap { applied, previous } => {
+            output.push(3);
+            write_bool(output, *applied);
+            write_optional_bytes(output, previous);
+        }
+    }
+}
+
+fn write_bool(output: &mut Vec<u8>, value: bool) {
+    output.push(u8::from(value));
+}
+
 #[derive(Clone, Debug)]
 struct CommandReader<'a> {
     input: &'a [u8],
@@ -345,6 +426,119 @@ impl<'a> CommandReader<'a> {
 
         if end > self.input.len() {
             return Err(KvCodecError::TooShort);
+        }
+
+        let bytes = &self.input[self.offset..end];
+        self.offset = end;
+
+        Ok(bytes)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SnapshotReader<'a> {
+    input: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> SnapshotReader<'a> {
+    fn new(input: &'a [u8]) -> Self {
+        Self { input, offset: 0 }
+    }
+
+    fn expect_magic(&mut self) -> Result<(), KvSnapshotError> {
+        let magic = self.read_exact(4)?;
+
+        if magic == b"KVS1" {
+            Ok(())
+        } else {
+            Err(KvSnapshotError::BadMagic)
+        }
+    }
+
+    fn expect_end(&self) -> Result<(), KvSnapshotError> {
+        if self.offset == self.input.len() {
+            Ok(())
+        } else {
+            Err(KvSnapshotError::TrailingBytes)
+        }
+    }
+
+    fn read_result(&mut self) -> Result<KvResult, KvSnapshotError> {
+        let result_tag = self.read_u8()?;
+
+        match result_tag {
+            1 => Ok(KvResult::Value(self.read_optional_bytes()?)),
+            2 => Ok(KvResult::PreviousValue(self.read_optional_bytes()?)),
+            3 => Ok(KvResult::CompareAndSwap {
+                applied: self.read_bool()?,
+                previous: self.read_optional_bytes()?,
+            }),
+            unknown => Err(KvSnapshotError::UnknownResult(unknown)),
+        }
+    }
+
+    fn read_bool(&mut self) -> Result<bool, KvSnapshotError> {
+        let tag = self.read_u8()?;
+
+        match tag {
+            0 => Ok(false),
+            1 => Ok(true),
+            unknown => Err(KvSnapshotError::UnknownBool(unknown)),
+        }
+    }
+
+    fn read_u8(&mut self) -> Result<u8, KvSnapshotError> {
+        let bytes = self.read_exact(1)?;
+
+        Ok(bytes[0])
+    }
+
+    fn read_u64(&mut self) -> Result<u64, KvSnapshotError> {
+        let bytes = self.read_exact(8)?;
+        let mut value = [0u8; 8];
+        value.copy_from_slice(bytes);
+
+        Ok(u64::from_be_bytes(value))
+    }
+
+    fn read_len(&mut self) -> Result<usize, KvSnapshotError> {
+        let length = self.read_u64()?;
+
+        usize::try_from(length).map_err(|_| KvSnapshotError::LengthOverflow)
+    }
+
+    fn read_string(&mut self) -> Result<String, KvSnapshotError> {
+        let bytes = self.read_bytes()?;
+
+        String::from_utf8(bytes).map_err(|_| KvSnapshotError::InvalidUtf8)
+    }
+
+    fn read_optional_bytes(&mut self) -> Result<Option<Vec<u8>>, KvSnapshotError> {
+        let option_tag = self.read_u8()?;
+
+        match option_tag {
+            0 => Ok(None),
+            1 => Ok(Some(self.read_bytes()?)),
+            unknown => Err(KvSnapshotError::UnknownOption(unknown)),
+        }
+    }
+
+    fn read_bytes(&mut self) -> Result<Vec<u8>, KvSnapshotError> {
+        let length = self.read_len()?;
+        let bytes = self.read_exact(length)?;
+
+        Ok(bytes.to_vec())
+    }
+
+    fn read_exact(&mut self, length: usize) -> Result<&'a [u8], KvSnapshotError> {
+        let end = self
+            .offset
+            .checked_add(length)
+            .ok_or(KvSnapshotError::LengthOverflow)?;
+
+        if end > self.input.len() {
+            return Err(KvSnapshotError::TooShort);
         }
 
         let bytes = &self.input[self.offset..end];
@@ -551,5 +745,73 @@ mod tests {
 
         assert_eq!(duplicate_result, Ok(KvResult::PreviousValue(None)));
         assert_eq!(state_machine.get("idempotent"), Some(&b"first"[..]));
+    }
+
+    #[test]
+    fn snapshot_restore_preserves_values_and_dedup_table() {
+        let mut state_machine = KvStateMachine::new();
+
+        state_machine
+            .apply(KvCommand {
+                client_id: 1,
+                sequence: 1,
+                op: KvOp::Put {
+                    key: "counter".to_owned(),
+                    value: b"one".to_vec(),
+                },
+            })
+            .expect("put should apply");
+        state_machine
+            .apply(KvCommand {
+                client_id: 1,
+                sequence: 2,
+                op: KvOp::CompareAndSwap {
+                    key: "counter".to_owned(),
+                    expected: Some(b"one".to_vec()),
+                    value: b"two".to_vec(),
+                },
+            })
+            .expect("cas should apply");
+        state_machine
+            .apply(KvCommand {
+                client_id: 2,
+                sequence: 1,
+                op: KvOp::Get {
+                    key: "missing".to_owned(),
+                },
+            })
+            .expect("get should apply");
+
+        let mut restored = KvStateMachine::restore_snapshot(&state_machine.snapshot())
+            .expect("snapshot should restore");
+        let duplicate = KvCommand {
+            client_id: 1,
+            sequence: 2,
+            op: KvOp::CompareAndSwap {
+                key: "counter".to_owned(),
+                expected: Some(b"one".to_vec()),
+                value: b"bad".to_vec(),
+            },
+        };
+
+        let duplicate_result = restored.apply(duplicate);
+
+        assert_eq!(restored, state_machine);
+        assert_eq!(
+            duplicate_result,
+            Ok(KvResult::CompareAndSwap {
+                applied: true,
+                previous: Some(b"one".to_vec())
+            })
+        );
+        assert_eq!(restored.get("counter"), Some(&b"two"[..]));
+    }
+
+    #[test]
+    fn snapshot_restore_rejects_bad_magic() {
+        assert_eq!(
+            KvStateMachine::restore_snapshot(b"BAD!"),
+            Err(KvSnapshotError::BadMagic)
+        );
     }
 }

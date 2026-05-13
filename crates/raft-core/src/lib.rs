@@ -76,10 +76,21 @@ pub struct LogEntry {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Snapshot {
+pub struct SnapshotMetadata {
     pub last_included_index: LogIndex,
     pub last_included_term: Term,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Snapshot {
+    pub metadata: SnapshotMetadata,
     pub data: Vec<u8>,
+}
+
+impl Snapshot {
+    pub fn new(metadata: SnapshotMetadata, data: Vec<u8>) -> Self {
+        Self { metadata, data }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1228,5 +1239,17 @@ mod tests {
                 last_log_index: 1
             }
         );
+    }
+
+    #[test]
+    fn snapshot_metadata_is_carried_with_snapshot_data() {
+        let metadata = SnapshotMetadata {
+            last_included_index: 12,
+            last_included_term: 4,
+        };
+        let snapshot = Snapshot::new(metadata.clone(), b"state".to_vec());
+
+        assert_eq!(snapshot.metadata, metadata);
+        assert_eq!(snapshot.data, b"state");
     }
 }
