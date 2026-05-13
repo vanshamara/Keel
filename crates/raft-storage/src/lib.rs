@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod wal;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StorageRoadmap {
     pub wal_crc32_framing: bool,
