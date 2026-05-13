@@ -621,6 +621,7 @@ impl Cluster {
                 Action::PersistHardState { .. }
                 | Action::AppendLog { .. }
                 | Action::TruncateLog { .. }
+                | Action::InstallSnapshot { .. }
                 | Action::ResetElectionTimer { .. } => {}
             }
         }

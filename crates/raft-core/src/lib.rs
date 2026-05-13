@@ -126,6 +126,16 @@ pub enum Message {
         conflict_term: Option<Term>,
         read_id: Option<ReadId>,
     },
+    InstallSnapshot {
+        from: NodeId,
+        term: Term,
+        snapshot: Snapshot,
+    },
+    InstallSnapshotResponse {
+        from: NodeId,
+        term: Term,
+        last_included_index: LogIndex,
+    },
     Propose {
         id: ProposalId,
         data: Vec<u8>,
@@ -166,6 +176,9 @@ pub enum Action {
     ApplyEntry {
         entry: LogEntry,
     },
+    InstallSnapshot {
+        snapshot: Snapshot,
+    },
     ResetElectionTimer {
         timeout_ticks: u64,
     },
@@ -185,9 +198,30 @@ pub enum RestoreError {
         expected_index: LogIndex,
         actual_index: LogIndex,
     },
+    CommitIndexBeforeSnapshot {
+        commit_index: LogIndex,
+        snapshot_index: LogIndex,
+    },
     CommitIndexBeyondLog {
         commit_index: LogIndex,
         last_log_index: LogIndex,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CompactError {
+    SnapshotDoesNotAdvance {
+        snapshot_index: LogIndex,
+        compacted_index: LogIndex,
+    },
+    SnapshotBeyondApplied {
+        snapshot_index: LogIndex,
+        last_applied: LogIndex,
+    },
+    SnapshotTermMismatch {
+        snapshot_index: LogIndex,
+        snapshot_term: Term,
+        actual_term: Option<Term>,
     },
 }
 
@@ -226,6 +260,7 @@ pub struct Node {
     current_term: Term,
     voted_for: Option<NodeId>,
     leader_id: Option<NodeId>,
+    snapshot: Option<Snapshot>,
     log: Vec<LogEntry>,
     commit_index: LogIndex,
     last_applied: LogIndex,
@@ -249,6 +284,7 @@ impl Node {
             current_term: 0,
             voted_for: None,
             leader_id: None,
+            snapshot: None,
             log: Vec::new(),
             commit_index: 0,
             last_applied: 0,
@@ -269,9 +305,32 @@ impl Node {
         hard_state: HardState,
         log: Vec<LogEntry>,
     ) -> Result<Self, RestoreError> {
-        validate_restored_log(&log)?;
+        Self::restore_with_snapshot(config, hard_state, None, log)
+    }
 
-        let last_log_index = log.last().map_or(0, |entry| entry.index);
+    pub fn restore_with_snapshot(
+        config: Config,
+        hard_state: HardState,
+        snapshot: Option<Snapshot>,
+        log: Vec<LogEntry>,
+    ) -> Result<Self, RestoreError> {
+        let snapshot_index = snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.metadata.last_included_index)
+            .unwrap_or(0);
+        validate_restored_log(snapshot_index, &log)?;
+
+        if hard_state.commit_index < snapshot_index {
+            return Err(RestoreError::CommitIndexBeforeSnapshot {
+                commit_index: hard_state.commit_index,
+                snapshot_index,
+            });
+        }
+
+        let last_log_index = log
+            .last()
+            .map(|entry| entry.index)
+            .unwrap_or(snapshot_index);
         if hard_state.commit_index > last_log_index {
             return Err(RestoreError::CommitIndexBeyondLog {
                 commit_index: hard_state.commit_index,
@@ -287,6 +346,7 @@ impl Node {
             current_term: hard_state.current_term,
             voted_for: hard_state.voted_for,
             leader_id: None,
+            snapshot,
             log,
             commit_index: hard_state.commit_index,
             last_applied: hard_state.commit_index,
@@ -335,15 +395,58 @@ impl Node {
     }
 
     pub fn last_log_index(&self) -> LogIndex {
-        self.log.last().map_or(0, |entry| entry.index)
+        self.log
+            .last()
+            .map(|entry| entry.index)
+            .unwrap_or_else(|| self.snapshot_index())
     }
 
     pub fn last_log_term(&self) -> Term {
-        self.log.last().map_or(0, |entry| entry.term)
+        self.log
+            .last()
+            .map(|entry| entry.term)
+            .unwrap_or_else(|| self.snapshot_term())
     }
 
     pub fn log(&self) -> &[LogEntry] {
         &self.log
+    }
+
+    pub fn snapshot(&self) -> Option<&Snapshot> {
+        self.snapshot.as_ref()
+    }
+
+    pub fn compact_log(&mut self, snapshot: Snapshot) -> Result<Vec<Action>, CompactError> {
+        let snapshot_index = snapshot.metadata.last_included_index;
+        let compacted_index = self.snapshot_index();
+
+        if snapshot_index <= compacted_index {
+            return Err(CompactError::SnapshotDoesNotAdvance {
+                snapshot_index,
+                compacted_index,
+            });
+        }
+
+        if snapshot_index > self.last_applied {
+            return Err(CompactError::SnapshotBeyondApplied {
+                snapshot_index,
+                last_applied: self.last_applied,
+            });
+        }
+
+        let actual_term = self.term_at(snapshot_index);
+        if actual_term != Some(snapshot.metadata.last_included_term) {
+            return Err(CompactError::SnapshotTermMismatch {
+                snapshot_index,
+                snapshot_term: snapshot.metadata.last_included_term,
+                actual_term,
+            });
+        }
+
+        let mut actions = Vec::new();
+        self.install_snapshot(snapshot, &mut actions);
+
+        Ok(actions)
     }
 
     pub fn step(&mut self, msg: Message) -> Vec<Action> {
@@ -396,6 +499,16 @@ impl Node {
                 conflict_term,
                 read_id,
             }),
+            Message::InstallSnapshot {
+                from,
+                term,
+                snapshot,
+            } => self.handle_install_snapshot(from, term, snapshot),
+            Message::InstallSnapshotResponse {
+                from,
+                term,
+                last_included_index,
+            } => self.handle_install_snapshot_response(from, term, last_included_index),
             Message::Propose { id, data } => self.handle_propose(id, data),
             Message::ReadIndexReq { id } => self.handle_read_index_req(id),
         }
@@ -537,6 +650,11 @@ impl Node {
         self.leader_id = Some(from);
         self.reset_election_timer(&mut actions);
 
+        if prev_log_index < self.snapshot_index() {
+            actions.push(self.reject_append(from, self.snapshot_index() + 1, None, read_id));
+            return actions;
+        }
+
         if prev_log_index > self.last_log_index() {
             actions.push(self.reject_append(from, self.last_log_index() + 1, None, read_id));
             return actions;
@@ -574,6 +692,69 @@ impl Node {
                 read_id,
             },
         });
+
+        actions
+    }
+
+    fn handle_install_snapshot(
+        &mut self,
+        from: NodeId,
+        term: Term,
+        snapshot: Snapshot,
+    ) -> Vec<Action> {
+        let mut actions = Vec::new();
+
+        if term < self.current_term {
+            actions.push(self.install_snapshot_response(from));
+            return actions;
+        }
+
+        if term > self.current_term || self.role != Role::Follower {
+            self.become_follower(term, Some(from), &mut actions);
+        }
+
+        self.leader_id = Some(from);
+        self.reset_election_timer(&mut actions);
+
+        if snapshot.metadata.last_included_index > self.snapshot_index() {
+            self.install_snapshot(snapshot, &mut actions);
+
+            if self.commit_index < self.snapshot_index() {
+                self.commit_index = self.snapshot_index();
+            }
+            if self.last_applied < self.snapshot_index() {
+                self.last_applied = self.snapshot_index();
+            }
+            actions.push(Action::PersistHardState {
+                hard_state: self.hard_state(),
+            });
+        }
+
+        actions.push(self.install_snapshot_response(from));
+
+        actions
+    }
+
+    fn handle_install_snapshot_response(
+        &mut self,
+        from: NodeId,
+        term: Term,
+        last_included_index: LogIndex,
+    ) -> Vec<Action> {
+        let mut actions = Vec::new();
+
+        if term > self.current_term {
+            self.become_follower(term, None, &mut actions);
+            return actions;
+        }
+
+        if self.role != Role::Leader || term != self.current_term {
+            return actions;
+        }
+
+        self.match_index.insert(from, last_included_index);
+        self.next_index.insert(from, last_included_index + 1);
+        self.send_append_to(from, &mut actions);
 
         actions
     }
@@ -826,6 +1007,12 @@ impl Node {
 
     fn send_append_to(&self, to: NodeId, actions: &mut Vec<Action>) {
         let next_index = self.next_index.get(&to).copied().unwrap_or(1).max(1);
+
+        if next_index <= self.snapshot_index() {
+            self.send_snapshot_to(to, actions);
+            return;
+        }
+
         let prev_log_index = next_index.saturating_sub(1);
         let entries = self.entries_from(next_index, self.config.max_entries_per_append);
 
@@ -851,6 +1038,12 @@ impl Node {
 
     fn send_read_index_to(&self, to: NodeId, read_id: ReadId, actions: &mut Vec<Action>) {
         let next_index = self.next_index.get(&to).copied().unwrap_or(1).max(1);
+
+        if next_index <= self.snapshot_index() {
+            self.send_snapshot_to(to, actions);
+            return;
+        }
+
         let prev_log_index = next_index.saturating_sub(1);
 
         actions.push(Action::SendMessage {
@@ -865,6 +1058,19 @@ impl Node {
                 read_id: Some(read_id),
             },
         });
+    }
+
+    fn send_snapshot_to(&self, to: NodeId, actions: &mut Vec<Action>) {
+        if let Some(snapshot) = self.snapshot.clone() {
+            actions.push(Action::SendMessage {
+                to,
+                msg: Message::InstallSnapshot {
+                    from: self.config.id,
+                    term: self.current_term,
+                    snapshot,
+                },
+            });
+        }
     }
 
     fn reject_append(
@@ -888,7 +1094,23 @@ impl Node {
         }
     }
 
+    fn install_snapshot_response(&self, to: NodeId) -> Action {
+        Action::SendMessage {
+            to,
+            msg: Message::InstallSnapshotResponse {
+                from: self.config.id,
+                term: self.current_term,
+                last_included_index: self.snapshot_index(),
+            },
+        }
+    }
+
     fn merge_entries(&mut self, entries: Vec<LogEntry>, actions: &mut Vec<Action>) {
+        let entries = entries
+            .into_iter()
+            .filter(|entry| entry.index > self.snapshot_index())
+            .collect::<Vec<_>>();
+
         if entries.is_empty() {
             return;
         }
@@ -922,7 +1144,15 @@ impl Node {
         if from == 0 || from > self.last_log_index() {
             return;
         }
-        let keep = (from - 1) as usize;
+
+        if from <= self.snapshot_index() {
+            self.log.clear();
+            self.pending_proposals.retain(|index, _| *index < from);
+            actions.push(Action::TruncateLog { from });
+            return;
+        }
+
+        let keep = (from - self.snapshot_index() - 1) as usize;
         self.log.truncate(keep);
         self.pending_proposals.retain(|index, _| *index < from);
         actions.push(Action::TruncateLog { from });
@@ -1089,14 +1319,54 @@ impl Node {
         if index == 0 {
             return None;
         }
-        self.log.get((index - 1) as usize)
+        if index <= self.snapshot_index() {
+            return None;
+        }
+
+        let offset = (index - self.snapshot_index() - 1) as usize;
+        self.log.get(offset).filter(|entry| entry.index == index)
     }
 
     fn term_at(&self, index: LogIndex) -> Option<Term> {
         if index == 0 {
             return Some(0);
         }
+        if index == self.snapshot_index() {
+            return Some(self.snapshot_term());
+        }
         self.entry_at(index).map(|entry| entry.term)
+    }
+
+    fn install_snapshot(&mut self, snapshot: Snapshot, actions: &mut Vec<Action>) {
+        let last_included_index = snapshot.metadata.last_included_index;
+        let last_included_term = snapshot.metadata.last_included_term;
+        let suffix_matches_snapshot_boundary =
+            self.term_at(last_included_index) == Some(last_included_term);
+
+        if suffix_matches_snapshot_boundary {
+            self.log.retain(|entry| entry.index > last_included_index);
+        } else {
+            self.log.clear();
+        }
+
+        self.pending_proposals
+            .retain(|index, _| *index > last_included_index);
+        self.snapshot = Some(snapshot.clone());
+        actions.push(Action::InstallSnapshot { snapshot });
+    }
+
+    fn snapshot_index(&self) -> LogIndex {
+        self.snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.metadata.last_included_index)
+            .unwrap_or(0)
+    }
+
+    fn snapshot_term(&self) -> Term {
+        self.snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.metadata.last_included_term)
+            .unwrap_or(0)
     }
 
     fn first_index_of_term(&self, term: Term) -> Option<LogIndex> {
@@ -1115,9 +1385,9 @@ impl Node {
     }
 }
 
-fn validate_restored_log(log: &[LogEntry]) -> Result<(), RestoreError> {
+fn validate_restored_log(snapshot_index: LogIndex, log: &[LogEntry]) -> Result<(), RestoreError> {
     for (position, entry) in log.iter().enumerate() {
-        let expected_index = position as u64 + 1;
+        let expected_index = snapshot_index + position as u64 + 1;
 
         if entry.index != expected_index {
             return Err(RestoreError::NonContiguousLog {
@@ -1138,11 +1408,7 @@ mod tests {
         let mut node = Node::new(Config::new(1, vec![1, 2, 3]));
         node.role = Role::Leader;
         node.current_term = 3;
-        node.log.push(LogEntry {
-            index: 1,
-            term: 2,
-            kind: EntryKind::Command(b"old".to_vec()),
-        });
+        node.log.push(log_entry(1, 2, b"old"));
         node.match_index.insert(1, 1);
         node.match_index.insert(2, 1);
         node.match_index.insert(3, 0);
@@ -1202,11 +1468,7 @@ mod tests {
             voted_for: Some(2),
             commit_index: 1,
         };
-        let log = vec![LogEntry {
-            index: 1,
-            term: 4,
-            kind: EntryKind::Command(b"stored".to_vec()),
-        }];
+        let log = vec![log_entry(1, 4, b"stored")];
 
         let node = Node::restore(config, hard_state.clone(), log.clone()).expect("restore works");
 
@@ -1224,11 +1486,7 @@ mod tests {
             voted_for: Some(2),
             commit_index: 2,
         };
-        let log = vec![LogEntry {
-            index: 1,
-            term: 4,
-            kind: EntryKind::Command(b"stored".to_vec()),
-        }];
+        let log = vec![log_entry(1, 4, b"stored")];
 
         let error = Node::restore(config, hard_state, log).expect_err("restore should fail");
 
@@ -1251,5 +1509,291 @@ mod tests {
 
         assert_eq!(snapshot.metadata, metadata);
         assert_eq!(snapshot.data, b"state");
+    }
+
+    #[test]
+    fn restore_with_snapshot_allows_log_suffix_after_snapshot() {
+        let config = Config::new(1, vec![1, 2, 3]);
+        let snapshot = Snapshot::new(
+            SnapshotMetadata {
+                last_included_index: 2,
+                last_included_term: 1,
+            },
+            b"snapshot".to_vec(),
+        );
+        let hard_state = HardState {
+            current_term: 3,
+            voted_for: Some(2),
+            commit_index: 3,
+        };
+        let log = vec![log_entry(3, 2, b"suffix")];
+
+        let node = Node::restore_with_snapshot(config, hard_state.clone(), Some(snapshot), log)
+            .expect("snapshot restore works");
+
+        assert_eq!(node.hard_state(), hard_state);
+        assert_eq!(node.last_log_index(), 3);
+        assert_eq!(node.term_at(2), Some(1));
+        assert_eq!(node.term_at(3), Some(2));
+    }
+
+    #[test]
+    fn compact_log_discards_applied_prefix_and_keeps_suffix() {
+        let mut node = Node::new(Config::new(1, vec![1, 2, 3]));
+        node.log = vec![
+            log_entry(1, 1, b"a"),
+            log_entry(2, 1, b"b"),
+            log_entry(3, 2, b"c"),
+            log_entry(4, 2, b"d"),
+        ];
+        node.commit_index = 4;
+        node.last_applied = 4;
+
+        let snapshot = Snapshot::new(
+            SnapshotMetadata {
+                last_included_index: 2,
+                last_included_term: 1,
+            },
+            b"kv snapshot".to_vec(),
+        );
+        let actions = node
+            .compact_log(snapshot.clone())
+            .expect("compaction should succeed");
+
+        assert_eq!(node.snapshot(), Some(&snapshot));
+        assert_eq!(node.log, vec![log_entry(3, 2, b"c"), log_entry(4, 2, b"d")]);
+        assert_eq!(node.term_at(2), Some(1));
+        assert_eq!(node.entry_at(1), None);
+        assert!(actions.iter().any(|action| {
+            matches!(
+                action,
+                Action::InstallSnapshot {
+                    snapshot: installed
+                } if installed == &snapshot
+            )
+        }));
+    }
+
+    #[test]
+    fn compact_log_rejects_unapplied_snapshot() {
+        let mut node = Node::new(Config::new(1, vec![1, 2, 3]));
+        node.log = vec![log_entry(1, 1, b"a"), log_entry(2, 1, b"b")];
+        node.commit_index = 2;
+        node.last_applied = 1;
+
+        let error = node
+            .compact_log(Snapshot::new(
+                SnapshotMetadata {
+                    last_included_index: 2,
+                    last_included_term: 1,
+                },
+                Vec::new(),
+            ))
+            .expect_err("unapplied snapshot should be rejected");
+
+        assert_eq!(
+            error,
+            CompactError::SnapshotBeyondApplied {
+                snapshot_index: 2,
+                last_applied: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn append_entries_accepts_snapshot_boundary_as_previous_log() {
+        let config = Config::new(2, vec![1, 2, 3]);
+        let snapshot = Snapshot::new(
+            SnapshotMetadata {
+                last_included_index: 2,
+                last_included_term: 1,
+            },
+            b"snapshot".to_vec(),
+        );
+        let hard_state = HardState {
+            current_term: 2,
+            voted_for: None,
+            commit_index: 2,
+        };
+        let mut node = Node::restore_with_snapshot(
+            config,
+            hard_state,
+            Some(snapshot),
+            vec![log_entry(3, 2, b"set")],
+        )
+        .expect("restore should work");
+
+        let actions = node.step(Message::AppendEntries {
+            from: 1,
+            term: 2,
+            prev_log_index: 2,
+            prev_log_term: 1,
+            entries: vec![log_entry(3, 2, b"set")],
+            leader_commit: 3,
+            read_id: None,
+        });
+
+        assert_eq!(node.commit_index(), 3);
+        assert!(actions.iter().any(|action| {
+            matches!(
+                action,
+                Action::SendMessage {
+                    msg: Message::AppendEntriesResponse {
+                        success: true,
+                        match_index: 3,
+                        ..
+                    },
+                    ..
+                }
+            )
+        }));
+        assert!(actions.iter().any(|action| {
+            matches!(
+                action,
+                Action::ApplyEntry {
+                    entry: LogEntry { index: 3, .. }
+                }
+            )
+        }));
+    }
+
+    #[test]
+    fn follower_installs_newer_snapshot_and_keeps_matching_suffix() {
+        let mut node = Node::new(Config::new(2, vec![1, 2, 3]));
+        node.current_term = 1;
+        node.log = vec![
+            log_entry(1, 1, b"a"),
+            log_entry(2, 1, b"b"),
+            log_entry(3, 2, b"c"),
+            log_entry(4, 2, b"d"),
+        ];
+        node.commit_index = 2;
+        node.last_applied = 2;
+
+        let snapshot = Snapshot::new(
+            SnapshotMetadata {
+                last_included_index: 3,
+                last_included_term: 2,
+            },
+            b"snapshot".to_vec(),
+        );
+        let actions = node.step(Message::InstallSnapshot {
+            from: 1,
+            term: 2,
+            snapshot: snapshot.clone(),
+        });
+
+        assert_eq!(node.current_term(), 2);
+        assert_eq!(node.commit_index(), 3);
+        assert_eq!(node.last_applied(), 3);
+        assert_eq!(node.snapshot(), Some(&snapshot));
+        assert_eq!(node.log, vec![log_entry(4, 2, b"d")]);
+        assert!(actions.iter().any(|action| {
+            matches!(
+                action,
+                Action::InstallSnapshot {
+                    snapshot: installed
+                } if installed == &snapshot
+            )
+        }));
+        assert!(actions.iter().any(|action| {
+            matches!(
+                action,
+                Action::SendMessage {
+                    msg: Message::InstallSnapshotResponse {
+                        term: 2,
+                        last_included_index: 3,
+                        ..
+                    },
+                    ..
+                }
+            )
+        }));
+    }
+
+    #[test]
+    fn leader_sends_snapshot_when_follower_is_behind_compacted_log() {
+        let mut node = Node::new(Config::new(1, vec![1, 2, 3]));
+        node.role = Role::Leader;
+        node.current_term = 3;
+        node.snapshot = Some(Snapshot::new(
+            SnapshotMetadata {
+                last_included_index: 3,
+                last_included_term: 2,
+            },
+            b"snapshot".to_vec(),
+        ));
+        node.log = vec![log_entry(4, 3, b"d")];
+        node.next_index.insert(2, 2);
+
+        let mut actions = Vec::new();
+        node.send_append_to(2, &mut actions);
+
+        assert!(actions.iter().any(|action| {
+            matches!(
+                action,
+                Action::SendMessage {
+                    to: 2,
+                    msg: Message::InstallSnapshot {
+                        term: 3,
+                        snapshot: Snapshot {
+                            metadata: SnapshotMetadata {
+                                last_included_index: 3,
+                                last_included_term: 2,
+                            },
+                            ..
+                        },
+                        ..
+                    },
+                }
+            )
+        }));
+    }
+
+    #[test]
+    fn leader_advances_follower_after_install_snapshot_response() {
+        let mut node = Node::new(Config::new(1, vec![1, 2, 3]));
+        node.role = Role::Leader;
+        node.current_term = 3;
+        node.snapshot = Some(Snapshot::new(
+            SnapshotMetadata {
+                last_included_index: 3,
+                last_included_term: 2,
+            },
+            b"snapshot".to_vec(),
+        ));
+        node.log = vec![log_entry(4, 3, b"d")];
+        node.next_index.insert(2, 1);
+        node.match_index.insert(2, 0);
+
+        let actions = node.step(Message::InstallSnapshotResponse {
+            from: 2,
+            term: 3,
+            last_included_index: 3,
+        });
+
+        assert_eq!(node.next_index.get(&2), Some(&4));
+        assert_eq!(node.match_index.get(&2), Some(&3));
+        assert!(actions.iter().any(|action| {
+            matches!(
+                action,
+                Action::SendMessage {
+                    to: 2,
+                    msg: Message::AppendEntries {
+                        prev_log_index: 3,
+                        entries,
+                        ..
+                    },
+                } if entries == &vec![log_entry(4, 3, b"d")]
+            )
+        }));
+    }
+
+    fn log_entry(index: LogIndex, term: Term, data: &[u8]) -> LogEntry {
+        LogEntry {
+            index,
+            term,
+            kind: EntryKind::Command(data.to_vec()),
+        }
     }
 }

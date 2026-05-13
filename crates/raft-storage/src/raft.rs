@@ -216,6 +216,9 @@ impl RaftStorage {
             Action::TruncateLog { from } => {
                 self.truncate_log(*from)?;
             }
+            Action::InstallSnapshot { snapshot } => {
+                self.save_snapshot(snapshot.clone())?;
+            }
             Action::SendMessage { .. }
             | Action::ApplyEntry { .. }
             | Action::ResetElectionTimer { .. }
