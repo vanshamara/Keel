@@ -1,7 +1,9 @@
 #![allow(dead_code)]
 
 use raft_client::Clerk;
-use raft_core::{EntryKind, LogIndex, NodeId, ProposalResult, ReadIndexResult};
+use raft_core::{
+    EntryKind, LogIndex, NodeId, ProposalResult, ReadIndexResult, Snapshot, SnapshotMetadata, Term,
+};
 use raft_kv::{decode_command, encode_command, KvCommand, KvError, KvOp, KvResult, KvStateMachine};
 use raft_testutil::Cluster;
 use std::collections::BTreeMap;
@@ -17,6 +19,7 @@ pub struct RaftKvCluster {
     pub raft: Cluster,
     state_machines: BTreeMap<NodeId, KvStateMachine>,
     applied_offsets: BTreeMap<NodeId, usize>,
+    installed_snapshot_counts: BTreeMap<NodeId, usize>,
     results: BTreeMap<(NodeId, LogIndex), Result<KvResult, KvError>>,
     clerks: BTreeMap<u64, Clerk>,
     next_proposal_id: u64,
@@ -29,11 +32,13 @@ impl RaftKvCluster {
             .map(|node_id| (*node_id, KvStateMachine::new()))
             .collect();
         let applied_offsets = node_ids.iter().map(|node_id| (*node_id, 0)).collect();
+        let installed_snapshot_counts = node_ids.iter().map(|node_id| (*node_id, 0)).collect();
 
         Self {
             raft: Cluster::new(node_ids),
             state_machines,
             applied_offsets,
+            installed_snapshot_counts,
             results: BTreeMap::new(),
             clerks: BTreeMap::new(),
             next_proposal_id: 1,
@@ -155,10 +160,68 @@ impl RaftKvCluster {
         ReadIndexKvResult::Timeout
     }
 
+    pub fn compact_leader_at_commit(&mut self) -> LogIndex {
+        let leader_id = self
+            .raft
+            .stable_leader()
+            .expect("cluster should have one leader");
+
+        self.compact_node_at_commit(leader_id)
+    }
+
+    pub fn compact_node_at_commit(&mut self, node_id: NodeId) -> LogIndex {
+        self.sync_state_machines();
+
+        let snapshot_index = self
+            .raft
+            .node(node_id)
+            .expect("node should exist")
+            .commit_index();
+        let snapshot_term = self
+            .snapshot_term(node_id, snapshot_index)
+            .expect("snapshot term should exist");
+        let snapshot_data = self
+            .state_machines
+            .get(&node_id)
+            .expect("node should have a KV state machine")
+            .snapshot();
+        let snapshot = Snapshot::new(
+            SnapshotMetadata {
+                last_included_index: snapshot_index,
+                last_included_term: snapshot_term,
+            },
+            snapshot_data,
+        );
+
+        self.raft
+            .compact_node_log(node_id, snapshot)
+            .expect("raft compaction should succeed");
+        self.sync_state_machines();
+
+        snapshot_index
+    }
+
+    pub fn installed_snapshot_count(&self, node_id: NodeId) -> usize {
+        self.installed_snapshot_counts
+            .get(&node_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub fn sync_state_machines(&mut self) {
         let node_ids = self.node_ids();
 
         for node_id in node_ids {
+            for snapshot_notification in self.raft.take_snapshot_notifications(node_id) {
+                let restored =
+                    KvStateMachine::restore_snapshot(&snapshot_notification.snapshot.data)
+                        .expect("raft snapshot should contain a valid KV snapshot");
+                self.state_machines.insert(node_id, restored);
+                self.applied_offsets
+                    .insert(node_id, snapshot_notification.applied_len);
+                *self.installed_snapshot_counts.entry(node_id).or_insert(0) += 1;
+            }
+
             let applied_entries = self.raft.applied_entries(node_id).to_vec();
             let offset = self.applied_offsets.get(&node_id).copied().unwrap_or(0);
 
@@ -247,5 +310,20 @@ impl RaftKvCluster {
                 }
             })
             .expect("committed KV result should exist")
+    }
+
+    fn snapshot_term(&self, node_id: NodeId, snapshot_index: LogIndex) -> Option<Term> {
+        let node = self.raft.node(node_id)?;
+
+        if let Some(snapshot) = node.snapshot() {
+            if snapshot.metadata.last_included_index == snapshot_index {
+                return Some(snapshot.metadata.last_included_term);
+            }
+        }
+
+        node.log()
+            .iter()
+            .find(|entry| entry.index == snapshot_index)
+            .map(|entry| entry.term)
     }
 }

@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use raft_core::{
-    Action, Config, EntryKind, LogEntry, Message, Node, NodeId, ProposalResult, ReadIndexResult,
-    Role, Term,
+    Action, CompactError, Config, EntryKind, LogEntry, Message, Node, NodeId, ProposalResult,
+    ReadIndexResult, Role, Snapshot, Term,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -27,6 +27,13 @@ pub struct ReadIndexNotification {
     pub result: ReadIndexResult,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotNotification {
+    pub node_id: NodeId,
+    pub snapshot: Snapshot,
+    pub applied_len: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct Cluster {
     nodes: BTreeMap<NodeId, Node>,
@@ -35,6 +42,7 @@ pub struct Cluster {
     applied: BTreeMap<NodeId, Vec<LogEntry>>,
     notifications: Vec<ProposalNotification>,
     read_notifications: Vec<ReadIndexNotification>,
+    snapshot_notifications: BTreeMap<NodeId, Vec<SnapshotNotification>>,
     observed_terms: BTreeMap<NodeId, Term>,
     random: DeterministicRandom,
 }
@@ -57,6 +65,7 @@ impl Cluster {
             applied: BTreeMap::new(),
             notifications: Vec::new(),
             read_notifications: Vec::new(),
+            snapshot_notifications: BTreeMap::new(),
             observed_terms: BTreeMap::new(),
             random: DeterministicRandom::new(seed),
         };
@@ -133,6 +142,12 @@ impl Cluster {
 
     pub fn read_notifications(&self) -> &[ReadIndexNotification] {
         &self.read_notifications
+    }
+
+    pub fn take_snapshot_notifications(&mut self, node_id: NodeId) -> Vec<SnapshotNotification> {
+        self.snapshot_notifications
+            .remove(&node_id)
+            .unwrap_or_default()
     }
 
     pub fn tick_all(&mut self) {
@@ -414,6 +429,23 @@ impl Cluster {
         Some(())
     }
 
+    pub fn compact_node_log(
+        &mut self,
+        node_id: NodeId,
+        snapshot: Snapshot,
+    ) -> Result<(), CompactError> {
+        let actions = self
+            .nodes
+            .get_mut(&node_id)
+            .expect("node should exist")
+            .compact_log(snapshot)?;
+
+        self.dispatch_actions(node_id, actions);
+        self.assert_step_invariants();
+
+        Ok(())
+    }
+
     pub fn read_index_result(&self, read_id: u64) -> Option<ReadIndexResult> {
         self.read_notifications
             .iter()
@@ -539,18 +571,19 @@ impl Cluster {
     }
 
     pub fn assert_committed_logs_converge(&self) {
-        let mut expected_committed_log = None::<Vec<LogEntry>>;
+        let nodes = self.nodes.iter().collect::<Vec<_>>();
 
-        for (node_id, node) in &self.nodes {
-            let committed_log = committed_log_for(node);
+        for left_index in 0..nodes.len() {
+            for right_index in (left_index + 1)..nodes.len() {
+                let (left_node_id, left_node) = nodes[left_index];
+                let (right_node_id, right_node) = nodes[right_index];
 
-            if let Some(expected) = &expected_committed_log {
-                assert_eq!(
-                    &committed_log, expected,
-                    "node {node_id} committed log does not match the cluster"
+                assert_matching_committed_entries_between(
+                    *left_node_id,
+                    left_node,
+                    *right_node_id,
+                    right_node,
                 );
-            } else {
-                expected_committed_log = Some(committed_log);
             }
         }
     }
@@ -575,14 +608,11 @@ impl Cluster {
             for right_index in (left_index + 1)..nodes.len() {
                 let (left_node_id, left_node) = nodes[left_index];
                 let (right_node_id, right_node) = nodes[right_index];
-                let left_committed_log = committed_log_for(left_node);
-                let right_committed_log = committed_log_for(right_node);
-                let shared_len = left_committed_log.len().min(right_committed_log.len());
-
-                assert_eq!(
-                    &left_committed_log[..shared_len],
-                    &right_committed_log[..shared_len],
-                    "nodes {left_node_id} and {right_node_id} have incompatible committed prefixes"
+                assert_matching_committed_entries_between(
+                    *left_node_id,
+                    left_node,
+                    *right_node_id,
+                    right_node,
                 );
             }
         }
@@ -618,10 +648,19 @@ impl Cluster {
                         result,
                     });
                 }
+                Action::InstallSnapshot { snapshot } => {
+                    let applied_len = self.applied.get(&from).map(Vec::len).unwrap_or(0);
+                    self.snapshot_notifications.entry(from).or_default().push(
+                        SnapshotNotification {
+                            node_id: from,
+                            snapshot,
+                            applied_len,
+                        },
+                    );
+                }
                 Action::PersistHardState { .. }
                 | Action::AppendLog { .. }
                 | Action::TruncateLog { .. }
-                | Action::InstallSnapshot { .. }
                 | Action::ResetElectionTimer { .. } => {}
             }
         }
@@ -688,12 +727,28 @@ impl DeterministicRandom {
     }
 }
 
-fn committed_log_for(node: &Node) -> Vec<LogEntry> {
-    node.log()
+fn assert_matching_committed_entries_between(
+    left_node_id: NodeId,
+    left_node: &Node,
+    right_node_id: NodeId,
+    right_node: &Node,
+) {
+    let left_entries = left_node
+        .log()
         .iter()
-        .filter(|entry| entry.index <= node.commit_index())
-        .cloned()
-        .collect()
+        .filter(|entry| entry.index <= left_node.commit_index());
+    let right_entries = right_node
+        .log()
+        .iter()
+        .filter(|entry| entry.index <= right_node.commit_index());
+
+    assert_matching_entries_between(
+        left_node_id,
+        left_entries,
+        right_node_id,
+        right_entries,
+        "committed",
+    );
 }
 
 fn assert_log_matching_between(
@@ -702,29 +757,51 @@ fn assert_log_matching_between(
     right_node_id: NodeId,
     right_node: &Node,
 ) {
-    let shared_len = left_node.log().len().min(right_node.log().len());
-    let mut prefixes_match = true;
+    assert_matching_entries_between(
+        left_node_id,
+        left_node.log().iter(),
+        right_node_id,
+        right_node.log().iter(),
+        "log",
+    );
+}
 
-    for entry_position in 0..shared_len {
-        let left_entry = &left_node.log()[entry_position];
-        let right_entry = &right_node.log()[entry_position];
+fn assert_matching_entries_between<'a>(
+    left_node_id: NodeId,
+    left_entries: impl Iterator<Item = &'a LogEntry>,
+    right_node_id: NodeId,
+    right_entries: impl Iterator<Item = &'a LogEntry>,
+    label: &str,
+) {
+    let left_entries = left_entries.collect::<Vec<_>>();
+    let right_entries = right_entries.collect::<Vec<_>>();
+    let mut left_position = 0usize;
+    let mut right_position = 0usize;
+
+    while left_position < left_entries.len() && right_position < right_entries.len() {
+        let left_entry = left_entries[left_position];
+        let right_entry = right_entries[right_position];
+
+        if left_entry.index < right_entry.index {
+            left_position += 1;
+            continue;
+        }
+
+        if right_entry.index < left_entry.index {
+            right_position += 1;
+            continue;
+        }
 
         if left_entry.term == right_entry.term {
-            assert!(
-                prefixes_match,
-                "nodes {left_node_id} and {right_node_id} violate log matching before index {}",
-                left_entry.index
-            );
             assert_eq!(
                 left_entry, right_entry,
-                "nodes {left_node_id} and {right_node_id} have different entries at index {} term {}",
+                "nodes {left_node_id} and {right_node_id} have different {label} entries at index {} term {}",
                 left_entry.index, left_entry.term
             );
         }
 
-        if left_entry != right_entry {
-            prefixes_match = false;
-        }
+        left_position += 1;
+        right_position += 1;
     }
 }
 
