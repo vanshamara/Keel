@@ -169,6 +169,18 @@ pub enum Action {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RestoreError {
+    NonContiguousLog {
+        expected_index: LogIndex,
+        actual_index: LogIndex,
+    },
+    CommitIndexBeyondLog {
+        commit_index: LogIndex,
+        last_log_index: LogIndex,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct PendingReadIndex {
     read_index: Option<LogIndex>,
     acks: BTreeSet<NodeId>,
@@ -239,6 +251,44 @@ impl Node {
             pending_proposals: BTreeMap::new(),
             pending_reads: BTreeMap::new(),
         }
+    }
+
+    pub fn restore(
+        config: Config,
+        hard_state: HardState,
+        log: Vec<LogEntry>,
+    ) -> Result<Self, RestoreError> {
+        validate_restored_log(&log)?;
+
+        let last_log_index = log.last().map_or(0, |entry| entry.index);
+        if hard_state.commit_index > last_log_index {
+            return Err(RestoreError::CommitIndexBeyondLog {
+                commit_index: hard_state.commit_index,
+                last_log_index,
+            });
+        }
+
+        let election_timeout = Self::computed_timeout(&config, hard_state.current_term);
+
+        Ok(Self {
+            config,
+            role: Role::Follower,
+            current_term: hard_state.current_term,
+            voted_for: hard_state.voted_for,
+            leader_id: None,
+            log,
+            commit_index: hard_state.commit_index,
+            last_applied: hard_state.commit_index,
+            election_elapsed: 0,
+            election_timeout,
+            heartbeat_elapsed: 0,
+            votes_granted: BTreeSet::new(),
+            votes_rejected: BTreeSet::new(),
+            next_index: BTreeMap::new(),
+            match_index: BTreeMap::new(),
+            pending_proposals: BTreeMap::new(),
+            pending_reads: BTreeMap::new(),
+        })
     }
 
     pub fn id(&self) -> NodeId {
@@ -495,6 +545,9 @@ impl Node {
 
         if leader_commit > self.commit_index {
             self.commit_index = leader_commit.min(self.last_log_index());
+            actions.push(Action::PersistHardState {
+                hard_state: self.hard_state(),
+            });
             self.apply_committed(&mut actions);
         }
 
@@ -880,6 +933,9 @@ impl Node {
 
             if replicated >= self.config.majority() {
                 self.commit_index = index;
+                actions.push(Action::PersistHardState {
+                    hard_state: self.hard_state(),
+                });
                 self.apply_committed(actions);
                 return;
             }
@@ -1048,6 +1104,21 @@ impl Node {
     }
 }
 
+fn validate_restored_log(log: &[LogEntry]) -> Result<(), RestoreError> {
+    for (position, entry) in log.iter().enumerate() {
+        let expected_index = position as u64 + 1;
+
+        if entry.index != expected_index {
+            return Err(RestoreError::NonContiguousLog {
+                expected_index,
+                actual_index: entry.index,
+            });
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1099,5 +1170,63 @@ mod tests {
                 }
             )
         }));
+        assert!(actions.iter().any(|action| {
+            matches!(
+                action,
+                Action::PersistHardState {
+                    hard_state: HardState {
+                        commit_index: 2,
+                        ..
+                    }
+                }
+            )
+        }));
+    }
+
+    #[test]
+    fn restore_loads_persisted_hard_state_and_log() {
+        let config = Config::new(1, vec![1, 2, 3]);
+        let hard_state = HardState {
+            current_term: 4,
+            voted_for: Some(2),
+            commit_index: 1,
+        };
+        let log = vec![LogEntry {
+            index: 1,
+            term: 4,
+            kind: EntryKind::Command(b"stored".to_vec()),
+        }];
+
+        let node = Node::restore(config, hard_state.clone(), log.clone()).expect("restore works");
+
+        assert_eq!(node.current_term(), hard_state.current_term);
+        assert_eq!(node.hard_state(), hard_state);
+        assert_eq!(node.log(), log.as_slice());
+        assert_eq!(node.last_applied(), 1);
+    }
+
+    #[test]
+    fn restore_rejects_commit_index_beyond_log() {
+        let config = Config::new(1, vec![1, 2, 3]);
+        let hard_state = HardState {
+            current_term: 4,
+            voted_for: Some(2),
+            commit_index: 2,
+        };
+        let log = vec![LogEntry {
+            index: 1,
+            term: 4,
+            kind: EntryKind::Command(b"stored".to_vec()),
+        }];
+
+        let error = Node::restore(config, hard_state, log).expect_err("restore should fail");
+
+        assert_eq!(
+            error,
+            RestoreError::CommitIndexBeyondLog {
+                commit_index: 2,
+                last_log_index: 1
+            }
+        );
     }
 }

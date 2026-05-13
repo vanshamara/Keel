@@ -1,5 +1,5 @@
 use crate::wal::{Wal, WalError};
-use raft_core::{EntryKind, HardState, LogEntry, LogIndex};
+use raft_core::{Action, EntryKind, HardState, LogEntry, LogIndex};
 use std::fmt;
 use std::path::Path;
 
@@ -163,6 +163,38 @@ impl RaftStorage {
 
         self.append_record(&record)?;
         apply_truncate_log(&mut self.recovered.log, from);
+
+        Ok(())
+    }
+
+    pub fn apply_action(&mut self, action: &Action) -> Result<(), RaftStorageError> {
+        match action {
+            Action::PersistHardState { hard_state } => {
+                self.persist_hard_state(hard_state.clone())?;
+            }
+            Action::AppendLog { entries } => {
+                self.append_log(entries.clone())?;
+            }
+            Action::TruncateLog { from } => {
+                self.truncate_log(*from)?;
+            }
+            Action::SendMessage { .. }
+            | Action::ApplyEntry { .. }
+            | Action::ResetElectionTimer { .. }
+            | Action::NotifyProposal { .. }
+            | Action::NotifyReadIndex { .. } => {}
+        }
+
+        Ok(())
+    }
+
+    pub fn apply_actions<'a>(
+        &mut self,
+        actions: impl IntoIterator<Item = &'a Action>,
+    ) -> Result<(), RaftStorageError> {
+        for action in actions {
+            self.apply_action(action)?;
+        }
 
         Ok(())
     }
@@ -466,6 +498,7 @@ impl<'a> RecordReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use raft_core::{Config, Message, Node, ProposalResult};
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -657,6 +690,60 @@ mod tests {
                 },
             ]
         );
+
+        remove_test_file(&path);
+    }
+
+    #[test]
+    fn storage_applies_node_actions_and_restores_node_state() {
+        let path = test_path("node_actions_restore");
+        let mut storage = RaftStorage::open(&path).expect("storage should open");
+        let mut config = Config::new(1, vec![1]);
+        config.election_timeout_ticks = 1;
+        config.election_timeout_jitter_ticks = 1;
+
+        let mut node = Node::new(config.clone());
+        let election_actions = node.tick();
+        storage
+            .apply_actions(&election_actions)
+            .expect("election actions should persist");
+
+        let proposal_actions = node.step(Message::Propose {
+            id: 42,
+            data: b"persisted command".to_vec(),
+        });
+        storage
+            .apply_actions(&proposal_actions)
+            .expect("proposal actions should persist");
+        storage.sync().expect("storage sync should succeed");
+
+        assert!(proposal_actions.iter().any(|action| {
+            matches!(
+                action,
+                Action::NotifyProposal {
+                    id: 42,
+                    result: ProposalResult::Committed { index: 2 },
+                }
+            )
+        }));
+
+        drop(storage);
+
+        let reopened_storage = RaftStorage::open(&path).expect("storage should reopen");
+
+        assert_eq!(reopened_storage.recovered().hard_state, node.hard_state());
+        assert_eq!(reopened_storage.recovered().log, node.log());
+
+        let restored_node = Node::restore(
+            config,
+            reopened_storage.recovered().hard_state.clone(),
+            reopened_storage.recovered().log.clone(),
+        )
+        .expect("node should restore from recovered state");
+
+        assert_eq!(restored_node.hard_state(), node.hard_state());
+        assert_eq!(restored_node.log(), node.log());
+        assert_eq!(restored_node.last_applied(), node.commit_index());
 
         remove_test_file(&path);
     }
