@@ -27,10 +27,15 @@ pub struct Cluster {
     applied: BTreeMap<NodeId, Vec<LogEntry>>,
     notifications: Vec<ProposalNotification>,
     observed_terms: BTreeMap<NodeId, Term>,
+    random: DeterministicRandom,
 }
 
 impl Cluster {
     pub fn new(voters: Vec<NodeId>) -> Self {
+        Self::new_seeded(voters, 0x5eed)
+    }
+
+    pub fn new_seeded(voters: Vec<NodeId>, seed: u64) -> Self {
         let mut nodes = BTreeMap::new();
         for id in &voters {
             nodes.insert(*id, Node::new(Config::new(*id, voters.clone())));
@@ -43,8 +48,10 @@ impl Cluster {
             applied: BTreeMap::new(),
             notifications: Vec::new(),
             observed_terms: BTreeMap::new(),
+            random: DeterministicRandom::new(seed),
         };
         cluster.record_observed_terms();
+        cluster.assert_step_invariants();
         cluster
     }
 
@@ -120,6 +127,7 @@ impl Cluster {
             let actions = self.nodes.get_mut(&id).expect("node exists").tick();
             self.record_observed_terms();
             self.dispatch_actions(id, actions);
+            self.assert_step_invariants();
         }
     }
 
@@ -128,16 +136,104 @@ impl Cluster {
             return false;
         };
 
+        self.deliver_envelope(envelope)
+    }
+
+    pub fn deliver_one_reordered(&mut self) -> bool {
+        if self.queue.is_empty() {
+            return false;
+        }
+
+        let message_index = self.random.next_index(self.queue.len());
+        let envelope = self
+            .queue
+            .remove(message_index)
+            .expect("random message index should be valid");
+
+        self.deliver_envelope(envelope)
+    }
+
+    pub fn deliver_some_reordered(&mut self, max_messages: usize) -> usize {
+        let mut delivered = 0usize;
+
+        while delivered < max_messages && self.deliver_one_reordered() {
+            delivered += 1;
+        }
+
+        delivered
+    }
+
+    pub fn deliver_all_reordered(&mut self) {
+        let mut delivered = 0usize;
+
+        while self.deliver_one_reordered() {
+            delivered += 1;
+            assert!(
+                delivered < 100_000,
+                "reordered message delivery did not quiesce"
+            );
+        }
+    }
+
+    pub fn drop_next_message(&mut self) -> Option<Envelope> {
+        let envelope = self.queue.pop_front();
+        self.assert_step_invariants();
+        envelope
+    }
+
+    pub fn drop_random_message(&mut self) -> Option<Envelope> {
+        if self.queue.is_empty() {
+            self.assert_step_invariants();
+            return None;
+        }
+
+        let message_index = self.random.next_index(self.queue.len());
+        let envelope = self.queue.remove(message_index);
+        self.assert_step_invariants();
+        envelope
+    }
+
+    pub fn drop_messages_on_link(&mut self, from: NodeId, to: NodeId) -> usize {
+        let dropped_count =
+            self.remove_queued_messages(|envelope| envelope.from == from && envelope.to == to);
+        self.assert_step_invariants();
+        dropped_count
+    }
+
+    pub fn drop_messages_between(&mut self, left: NodeId, right: NodeId) -> usize {
+        let dropped_count = self.remove_queued_messages(|envelope| {
+            (envelope.from == left && envelope.to == right)
+                || (envelope.from == right && envelope.to == left)
+        });
+        self.assert_step_invariants();
+        dropped_count
+    }
+
+    pub fn reorder_next_message_to_back(&mut self) -> bool {
+        let Some(envelope) = self.queue.pop_front() else {
+            self.assert_step_invariants();
+            return false;
+        };
+
+        self.queue.push_back(envelope);
+        self.assert_step_invariants();
+        true
+    }
+
+    fn deliver_envelope(&mut self, envelope: Envelope) -> bool {
         if self.is_blocked(envelope.from, envelope.to) {
+            self.assert_step_invariants();
             return true;
         }
 
         let Some(node) = self.nodes.get_mut(&envelope.to) else {
+            self.assert_step_invariants();
             return true;
         };
         let actions = node.step(envelope.msg);
         self.record_observed_terms();
         self.dispatch_actions(envelope.to, actions);
+        self.assert_step_invariants();
         true
     }
 
@@ -156,6 +252,13 @@ impl Cluster {
         }
     }
 
+    pub fn run_ticks_reordered(&mut self, ticks: usize) {
+        for _ in 0..ticks {
+            self.tick_all();
+            self.deliver_all_reordered();
+        }
+    }
+
     pub fn run_until_leader(&mut self, max_ticks: usize) -> Option<NodeId> {
         for _ in 0..max_ticks {
             self.tick_all();
@@ -164,6 +267,19 @@ impl Cluster {
                 return Some(leader);
             }
         }
+        None
+    }
+
+    pub fn run_until_leader_reordered(&mut self, max_ticks: usize) -> Option<NodeId> {
+        for _ in 0..max_ticks {
+            self.tick_all();
+            self.deliver_all_reordered();
+
+            if let Some(leader) = self.stable_leader() {
+                return Some(leader);
+            }
+        }
+
         None
     }
 
@@ -184,9 +300,32 @@ impl Cluster {
         None
     }
 
+    pub fn run_until_single_leader_among_reordered(
+        &mut self,
+        candidate_node_ids: &[NodeId],
+        max_ticks: usize,
+    ) -> Option<NodeId> {
+        for _ in 0..max_ticks {
+            self.tick_all();
+            self.deliver_all_reordered();
+
+            let leaders = self.leader_ids_among(candidate_node_ids);
+            if leaders.len() == 1 {
+                return leaders.first().copied();
+            }
+        }
+
+        None
+    }
+
     pub fn propose(&mut self, data: Vec<u8>, proposal_id: u64) -> Option<ProposalResult> {
         let leader = self.stable_leader()?;
         self.propose_to(leader, data, proposal_id)
+    }
+
+    pub fn propose_reordered(&mut self, data: Vec<u8>, proposal_id: u64) -> Option<ProposalResult> {
+        let leader = self.stable_leader()?;
+        self.propose_to_reordered(leader, data, proposal_id)
     }
 
     pub fn propose_to(
@@ -195,6 +334,28 @@ impl Cluster {
         data: Vec<u8>,
         proposal_id: u64,
     ) -> Option<ProposalResult> {
+        self.submit_proposal_to(node_id, data, proposal_id)?;
+        self.deliver_all();
+        self.proposal_result(proposal_id)
+    }
+
+    pub fn propose_to_reordered(
+        &mut self,
+        node_id: NodeId,
+        data: Vec<u8>,
+        proposal_id: u64,
+    ) -> Option<ProposalResult> {
+        self.submit_proposal_to(node_id, data, proposal_id)?;
+        self.deliver_all_reordered();
+        self.proposal_result(proposal_id)
+    }
+
+    pub fn submit_proposal_to(
+        &mut self,
+        node_id: NodeId,
+        data: Vec<u8>,
+        proposal_id: u64,
+    ) -> Option<()> {
         let node = self.nodes.get_mut(&node_id)?;
         let actions = node.step(Message::Propose {
             id: proposal_id,
@@ -202,7 +363,11 @@ impl Cluster {
         });
         self.record_observed_terms();
         self.dispatch_actions(node_id, actions);
-        self.deliver_all();
+        self.assert_step_invariants();
+        Some(())
+    }
+
+    pub fn proposal_result(&self, proposal_id: u64) -> Option<ProposalResult> {
         self.notifications
             .iter()
             .rev()
@@ -230,6 +395,27 @@ impl Cluster {
         false
     }
 
+    pub fn wait_for_committed_command_count_reordered(
+        &mut self,
+        expected_command_count: usize,
+        max_ticks: usize,
+    ) -> bool {
+        for _ in 0..max_ticks {
+            let all_nodes_caught_up = self
+                .node_ids()
+                .all(|node_id| self.committed_commands(node_id).len() >= expected_command_count);
+
+            if all_nodes_caught_up {
+                return true;
+            }
+
+            self.tick_all();
+            self.deliver_all_reordered();
+        }
+
+        false
+    }
+
     pub fn partition(&mut self, left: &[NodeId], right: &[NodeId]) {
         for from in left {
             for to in right {
@@ -237,6 +423,7 @@ impl Cluster {
                 self.blocked.insert((*to, *from));
             }
         }
+        self.assert_step_invariants();
     }
 
     pub fn isolate(&mut self, node_id: NodeId) {
@@ -246,6 +433,7 @@ impl Cluster {
 
     pub fn heal(&mut self) {
         self.blocked.clear();
+        self.assert_step_invariants();
     }
 
     pub fn all_committed_commands_equal(&self) -> bool {
@@ -333,6 +521,33 @@ impl Cluster {
         }
     }
 
+    pub fn assert_committed_log_prefixes_are_compatible(&self) {
+        let nodes = self.nodes.iter().collect::<Vec<_>>();
+
+        for left_index in 0..nodes.len() {
+            for right_index in (left_index + 1)..nodes.len() {
+                let (left_node_id, left_node) = nodes[left_index];
+                let (right_node_id, right_node) = nodes[right_index];
+                let left_committed_log = committed_log_for(left_node);
+                let right_committed_log = committed_log_for(right_node);
+                let shared_len = left_committed_log.len().min(right_committed_log.len());
+
+                assert_eq!(
+                    &left_committed_log[..shared_len],
+                    &right_committed_log[..shared_len],
+                    "nodes {left_node_id} and {right_node_id} have incompatible committed prefixes"
+                );
+            }
+        }
+    }
+
+    pub fn assert_step_invariants(&self) {
+        self.assert_at_most_one_leader_per_term();
+        self.assert_terms_never_go_backward();
+        self.assert_log_matching_property();
+        self.assert_committed_log_prefixes_are_compatible();
+    }
+
     fn dispatch_actions(&mut self, from: NodeId, actions: Vec<Action>) {
         for action in actions {
             match action {
@@ -357,6 +572,22 @@ impl Cluster {
         }
     }
 
+    fn remove_queued_messages(&mut self, mut should_drop: impl FnMut(&Envelope) -> bool) -> usize {
+        let mut kept_messages = VecDeque::new();
+        let mut dropped_count = 0usize;
+
+        while let Some(envelope) = self.queue.pop_front() {
+            if should_drop(&envelope) {
+                dropped_count += 1;
+            } else {
+                kept_messages.push_back(envelope);
+            }
+        }
+
+        self.queue = kept_messages;
+        dropped_count
+    }
+
     fn is_blocked(&self, from: NodeId, to: NodeId) -> bool {
         self.blocked.contains(&(from, to))
     }
@@ -373,6 +604,32 @@ impl Cluster {
 
             self.observed_terms.insert(*node_id, current_term);
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DeterministicRandom {
+    state: u64,
+}
+
+impl DeterministicRandom {
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self
+            .state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+
+        self.state
+    }
+
+    fn next_index(&mut self, len: usize) -> usize {
+        assert!(len > 0, "cannot choose an index from an empty range");
+
+        (self.next_u64() as usize) % len
     }
 }
 
