@@ -15,9 +15,8 @@ implementation slice contains:
 - `linchecker`: small brute-force checker seed for validating later WGL work.
 - placeholder crates for storage, transport, client, and benchmarks.
 
-The source of truth for the long-form project direction is
-`docs/raft_kv_project_plan.md`. Static membership is the v1 scope; membership
-changes are intentionally out of scope.
+Static membership is the v1 scope; membership changes are intentionally out of
+scope.
 
 ## Intended Checks
 
