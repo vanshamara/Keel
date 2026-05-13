@@ -30,6 +30,9 @@ dependencies = [
 [[package]]
 name = "raft-storage"
 version = "0.1.0"
+dependencies = [
+ "raft-core",
+]
 
 [[package]]
 name = "raft-testutil"

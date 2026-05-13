@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod raft;
 pub mod wal;
 
 #[derive(Clone, Debug, Eq, PartialEq)]

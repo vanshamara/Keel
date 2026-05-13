@@ -1,0 +1,677 @@
+use crate::wal::{Wal, WalError};
+use raft_core::{EntryKind, HardState, LogEntry, LogIndex};
+use std::fmt;
+use std::path::Path;
+
+const MAGIC: &[u8; 4] = b"KRFT";
+const TAG_HARD_STATE: u8 = 1;
+const TAG_APPEND_LOG: u8 = 2;
+const TAG_TRUNCATE_LOG: u8 = 3;
+const TAG_ENTRY_NOOP: u8 = 1;
+const TAG_ENTRY_COMMAND: u8 = 2;
+const TAG_OPTION_NONE: u8 = 0;
+const TAG_OPTION_SOME: u8 = 1;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RaftStorageRecord {
+    HardState(HardState),
+    AppendLog { entries: Vec<LogEntry> },
+    TruncateLog { from: LogIndex },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveredRaftState {
+    pub hard_state: HardState,
+    pub log: Vec<LogEntry>,
+}
+
+impl Default for RecoveredRaftState {
+    fn default() -> Self {
+        Self {
+            hard_state: HardState {
+                current_term: 0,
+                voted_for: None,
+                commit_index: 0,
+            },
+            log: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum RaftStorageError {
+    Wal(WalError),
+    Codec(RaftStorageCodecError),
+    Replay(String),
+}
+
+impl fmt::Display for RaftStorageError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RaftStorageError::Wal(error) => write!(formatter, "{error}"),
+            RaftStorageError::Codec(error) => write!(formatter, "{error}"),
+            RaftStorageError::Replay(reason) => {
+                write!(formatter, "Raft storage replay failed: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RaftStorageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            RaftStorageError::Wal(error) => Some(error),
+            RaftStorageError::Codec(error) => Some(error),
+            RaftStorageError::Replay(_) => None,
+        }
+    }
+}
+
+impl From<WalError> for RaftStorageError {
+    fn from(error: WalError) -> Self {
+        RaftStorageError::Wal(error)
+    }
+}
+
+impl From<RaftStorageCodecError> for RaftStorageError {
+    fn from(error: RaftStorageCodecError) -> Self {
+        RaftStorageError::Codec(error)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RaftStorageCodecError {
+    TooShort,
+    BadMagic,
+    UnknownRecord(u8),
+    UnknownEntryKind(u8),
+    UnknownOption(u8),
+    LengthOverflow,
+    TrailingBytes,
+}
+
+impl fmt::Display for RaftStorageCodecError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RaftStorageCodecError::TooShort => {
+                write!(formatter, "Raft storage record is too short")
+            }
+            RaftStorageCodecError::BadMagic => {
+                write!(formatter, "Raft storage record has bad magic")
+            }
+            RaftStorageCodecError::UnknownRecord(tag) => {
+                write!(formatter, "unknown Raft storage record tag {tag}")
+            }
+            RaftStorageCodecError::UnknownEntryKind(tag) => {
+                write!(formatter, "unknown Raft log entry kind tag {tag}")
+            }
+            RaftStorageCodecError::UnknownOption(tag) => {
+                write!(formatter, "unknown option tag {tag}")
+            }
+            RaftStorageCodecError::LengthOverflow => {
+                write!(formatter, "Raft storage record length overflowed")
+            }
+            RaftStorageCodecError::TrailingBytes => {
+                write!(formatter, "Raft storage record has trailing bytes")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RaftStorageCodecError {}
+
+#[derive(Debug)]
+pub struct RaftStorage {
+    wal: Wal,
+    recovered: RecoveredRaftState,
+}
+
+impl RaftStorage {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, RaftStorageError> {
+        let wal = Wal::open(path)?;
+        let recovered = replay_wal(&wal)?;
+
+        Ok(Self { wal, recovered })
+    }
+
+    pub fn recovered(&self) -> &RecoveredRaftState {
+        &self.recovered
+    }
+
+    pub fn persist_hard_state(&mut self, hard_state: HardState) -> Result<(), RaftStorageError> {
+        let record = RaftStorageRecord::HardState(hard_state.clone());
+
+        self.append_record(&record)?;
+        self.recovered.hard_state = hard_state;
+
+        Ok(())
+    }
+
+    pub fn append_log(&mut self, entries: Vec<LogEntry>) -> Result<(), RaftStorageError> {
+        let record = RaftStorageRecord::AppendLog {
+            entries: entries.clone(),
+        };
+
+        self.append_record(&record)?;
+        apply_append_log(&mut self.recovered.log, entries)?;
+
+        Ok(())
+    }
+
+    pub fn truncate_log(&mut self, from: LogIndex) -> Result<(), RaftStorageError> {
+        let record = RaftStorageRecord::TruncateLog { from };
+
+        self.append_record(&record)?;
+        apply_truncate_log(&mut self.recovered.log, from);
+
+        Ok(())
+    }
+
+    pub fn sync(&self) -> Result<(), RaftStorageError> {
+        self.wal.sync()?;
+
+        Ok(())
+    }
+
+    fn append_record(&mut self, record: &RaftStorageRecord) -> Result<(), RaftStorageError> {
+        let bytes = encode_record(record)?;
+        self.wal.append(&bytes)?;
+
+        Ok(())
+    }
+}
+
+pub fn replay_records(
+    records: &[RaftStorageRecord],
+) -> Result<RecoveredRaftState, RaftStorageError> {
+    let mut recovered = RecoveredRaftState::default();
+
+    for record in records {
+        apply_record(&mut recovered, record.clone())?;
+    }
+
+    Ok(recovered)
+}
+
+pub fn encode_record(record: &RaftStorageRecord) -> Result<Vec<u8>, RaftStorageCodecError> {
+    let mut output = Vec::new();
+
+    output.extend_from_slice(MAGIC);
+
+    match record {
+        RaftStorageRecord::HardState(hard_state) => {
+            output.push(TAG_HARD_STATE);
+            write_hard_state(&mut output, hard_state);
+        }
+        RaftStorageRecord::AppendLog { entries } => {
+            output.push(TAG_APPEND_LOG);
+            write_u64(&mut output, entries.len() as u64);
+            for entry in entries {
+                write_log_entry(&mut output, entry);
+            }
+        }
+        RaftStorageRecord::TruncateLog { from } => {
+            output.push(TAG_TRUNCATE_LOG);
+            write_u64(&mut output, *from);
+        }
+    }
+
+    Ok(output)
+}
+
+pub fn decode_record(bytes: &[u8]) -> Result<RaftStorageRecord, RaftStorageCodecError> {
+    let mut reader = RecordReader::new(bytes);
+
+    reader.expect_magic()?;
+    let tag = reader.read_u8()?;
+    let record = match tag {
+        TAG_HARD_STATE => RaftStorageRecord::HardState(reader.read_hard_state()?),
+        TAG_APPEND_LOG => {
+            let entry_count = reader.read_len()?;
+            let mut entries = Vec::with_capacity(entry_count);
+
+            for _ in 0..entry_count {
+                entries.push(reader.read_log_entry()?);
+            }
+
+            RaftStorageRecord::AppendLog { entries }
+        }
+        TAG_TRUNCATE_LOG => RaftStorageRecord::TruncateLog {
+            from: reader.read_u64()?,
+        },
+        unknown => return Err(RaftStorageCodecError::UnknownRecord(unknown)),
+    };
+
+    reader.expect_end()?;
+
+    Ok(record)
+}
+
+fn replay_wal(wal: &Wal) -> Result<RecoveredRaftState, RaftStorageError> {
+    let mut recovered = RecoveredRaftState::default();
+
+    for wal_record in wal.records() {
+        let record = decode_record(&wal_record.data)?;
+        apply_record(&mut recovered, record)?;
+    }
+
+    Ok(recovered)
+}
+
+fn apply_record(
+    recovered: &mut RecoveredRaftState,
+    record: RaftStorageRecord,
+) -> Result<(), RaftStorageError> {
+    match record {
+        RaftStorageRecord::HardState(hard_state) => {
+            recovered.hard_state = hard_state;
+        }
+        RaftStorageRecord::AppendLog { entries } => {
+            apply_append_log(&mut recovered.log, entries)?;
+        }
+        RaftStorageRecord::TruncateLog { from } => {
+            apply_truncate_log(&mut recovered.log, from);
+        }
+    }
+
+    Ok(())
+}
+
+fn apply_append_log(
+    log: &mut Vec<LogEntry>,
+    entries: Vec<LogEntry>,
+) -> Result<(), RaftStorageError> {
+    for entry in entries {
+        let expected_index = log.len() as u64 + 1;
+
+        if entry.index == expected_index {
+            log.push(entry);
+            continue;
+        }
+
+        if entry.index <= log.len() as u64 {
+            let existing = &log[(entry.index - 1) as usize];
+            if existing == &entry {
+                continue;
+            }
+        }
+
+        return Err(RaftStorageError::Replay(format!(
+            "cannot append entry at index {}, expected {}",
+            entry.index, expected_index
+        )));
+    }
+
+    Ok(())
+}
+
+fn apply_truncate_log(log: &mut Vec<LogEntry>, from: LogIndex) {
+    if from == 0 {
+        log.clear();
+        return;
+    }
+
+    let keep = from.saturating_sub(1) as usize;
+    if keep < log.len() {
+        log.truncate(keep);
+    }
+}
+
+fn write_hard_state(output: &mut Vec<u8>, hard_state: &HardState) {
+    write_u64(output, hard_state.current_term);
+    write_optional_u64(output, hard_state.voted_for);
+    write_u64(output, hard_state.commit_index);
+}
+
+fn write_log_entry(output: &mut Vec<u8>, entry: &LogEntry) {
+    write_u64(output, entry.index);
+    write_u64(output, entry.term);
+
+    match &entry.kind {
+        EntryKind::Noop => {
+            output.push(TAG_ENTRY_NOOP);
+        }
+        EntryKind::Command(data) => {
+            output.push(TAG_ENTRY_COMMAND);
+            write_bytes(output, data);
+        }
+    }
+}
+
+fn write_optional_u64(output: &mut Vec<u8>, value: Option<u64>) {
+    match value {
+        Some(value) => {
+            output.push(TAG_OPTION_SOME);
+            write_u64(output, value);
+        }
+        None => {
+            output.push(TAG_OPTION_NONE);
+        }
+    }
+}
+
+fn write_bytes(output: &mut Vec<u8>, bytes: &[u8]) {
+    write_u64(output, bytes.len() as u64);
+    output.extend_from_slice(bytes);
+}
+
+fn write_u64(output: &mut Vec<u8>, value: u64) {
+    output.extend_from_slice(&value.to_be_bytes());
+}
+
+#[derive(Clone, Debug)]
+struct RecordReader<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> RecordReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, offset: 0 }
+    }
+
+    fn expect_magic(&mut self) -> Result<(), RaftStorageCodecError> {
+        let magic = self.read_exact(4)?;
+
+        if magic == MAGIC {
+            Ok(())
+        } else {
+            Err(RaftStorageCodecError::BadMagic)
+        }
+    }
+
+    fn expect_end(&self) -> Result<(), RaftStorageCodecError> {
+        if self.offset == self.bytes.len() {
+            Ok(())
+        } else {
+            Err(RaftStorageCodecError::TrailingBytes)
+        }
+    }
+
+    fn read_hard_state(&mut self) -> Result<HardState, RaftStorageCodecError> {
+        Ok(HardState {
+            current_term: self.read_u64()?,
+            voted_for: self.read_optional_u64()?,
+            commit_index: self.read_u64()?,
+        })
+    }
+
+    fn read_log_entry(&mut self) -> Result<LogEntry, RaftStorageCodecError> {
+        let index = self.read_u64()?;
+        let term = self.read_u64()?;
+        let kind_tag = self.read_u8()?;
+        let kind = match kind_tag {
+            TAG_ENTRY_NOOP => EntryKind::Noop,
+            TAG_ENTRY_COMMAND => EntryKind::Command(self.read_bytes()?),
+            unknown => return Err(RaftStorageCodecError::UnknownEntryKind(unknown)),
+        };
+
+        Ok(LogEntry { index, term, kind })
+    }
+
+    fn read_optional_u64(&mut self) -> Result<Option<u64>, RaftStorageCodecError> {
+        let option_tag = self.read_u8()?;
+
+        match option_tag {
+            TAG_OPTION_NONE => Ok(None),
+            TAG_OPTION_SOME => Ok(Some(self.read_u64()?)),
+            unknown => Err(RaftStorageCodecError::UnknownOption(unknown)),
+        }
+    }
+
+    fn read_bytes(&mut self) -> Result<Vec<u8>, RaftStorageCodecError> {
+        let length = self.read_len()?;
+        let bytes = self.read_exact(length)?;
+
+        Ok(bytes.to_vec())
+    }
+
+    fn read_len(&mut self) -> Result<usize, RaftStorageCodecError> {
+        let length = self.read_u64()?;
+
+        usize::try_from(length).map_err(|_| RaftStorageCodecError::LengthOverflow)
+    }
+
+    fn read_u64(&mut self) -> Result<u64, RaftStorageCodecError> {
+        let bytes = self.read_exact(8)?;
+        let mut value = [0u8; 8];
+        value.copy_from_slice(bytes);
+
+        Ok(u64::from_be_bytes(value))
+    }
+
+    fn read_u8(&mut self) -> Result<u8, RaftStorageCodecError> {
+        let bytes = self.read_exact(1)?;
+
+        Ok(bytes[0])
+    }
+
+    fn read_exact(&mut self, length: usize) -> Result<&'a [u8], RaftStorageCodecError> {
+        let end = self
+            .offset
+            .checked_add(length)
+            .ok_or(RaftStorageCodecError::LengthOverflow)?;
+
+        if end > self.bytes.len() {
+            return Err(RaftStorageCodecError::TooShort);
+        }
+
+        let result = &self.bytes[self.offset..end];
+        self.offset = end;
+
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn record_codec_round_trips_all_record_types() {
+        let records = vec![
+            RaftStorageRecord::HardState(HardState {
+                current_term: 4,
+                voted_for: Some(2),
+                commit_index: 7,
+            }),
+            RaftStorageRecord::AppendLog {
+                entries: vec![
+                    LogEntry {
+                        index: 1,
+                        term: 4,
+                        kind: EntryKind::Noop,
+                    },
+                    LogEntry {
+                        index: 2,
+                        term: 4,
+                        kind: EntryKind::Command(b"set x".to_vec()),
+                    },
+                ],
+            },
+            RaftStorageRecord::TruncateLog { from: 2 },
+        ];
+
+        for record in records {
+            let encoded = encode_record(&record).expect("record should encode");
+            let decoded = decode_record(&encoded).expect("record should decode");
+
+            assert_eq!(decoded, record);
+        }
+    }
+
+    #[test]
+    fn record_codec_rejects_bad_magic() {
+        let error = decode_record(b"BAD!").expect_err("bad magic should fail");
+
+        assert_eq!(error, RaftStorageCodecError::BadMagic);
+    }
+
+    #[test]
+    fn replay_records_keeps_latest_hard_state_and_log() {
+        let records = vec![
+            RaftStorageRecord::HardState(HardState {
+                current_term: 1,
+                voted_for: Some(1),
+                commit_index: 0,
+            }),
+            RaftStorageRecord::AppendLog {
+                entries: vec![
+                    LogEntry {
+                        index: 1,
+                        term: 1,
+                        kind: EntryKind::Noop,
+                    },
+                    LogEntry {
+                        index: 2,
+                        term: 1,
+                        kind: EntryKind::Command(b"old".to_vec()),
+                    },
+                ],
+            },
+            RaftStorageRecord::TruncateLog { from: 2 },
+            RaftStorageRecord::AppendLog {
+                entries: vec![LogEntry {
+                    index: 2,
+                    term: 2,
+                    kind: EntryKind::Command(b"new".to_vec()),
+                }],
+            },
+            RaftStorageRecord::HardState(HardState {
+                current_term: 2,
+                voted_for: Some(3),
+                commit_index: 2,
+            }),
+        ];
+
+        let recovered = replay_records(&records).expect("records should replay");
+
+        assert_eq!(
+            recovered.hard_state,
+            HardState {
+                current_term: 2,
+                voted_for: Some(3),
+                commit_index: 2,
+            }
+        );
+        assert_eq!(
+            recovered.log,
+            vec![
+                LogEntry {
+                    index: 1,
+                    term: 1,
+                    kind: EntryKind::Noop,
+                },
+                LogEntry {
+                    index: 2,
+                    term: 2,
+                    kind: EntryKind::Command(b"new".to_vec()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn replay_rejects_non_contiguous_append() {
+        let records = vec![RaftStorageRecord::AppendLog {
+            entries: vec![LogEntry {
+                index: 2,
+                term: 1,
+                kind: EntryKind::Command(b"gap".to_vec()),
+            }],
+        }];
+
+        let error = replay_records(&records).expect_err("gap should be rejected");
+
+        assert!(matches!(error, RaftStorageError::Replay(_)));
+    }
+
+    #[test]
+    fn storage_reopens_and_recovers_latest_state() {
+        let path = test_path("storage_reopens");
+        let mut storage = RaftStorage::open(&path).expect("storage should open");
+
+        storage
+            .persist_hard_state(HardState {
+                current_term: 3,
+                voted_for: Some(2),
+                commit_index: 0,
+            })
+            .expect("hard state persist should succeed");
+        storage
+            .append_log(vec![
+                LogEntry {
+                    index: 1,
+                    term: 3,
+                    kind: EntryKind::Noop,
+                },
+                LogEntry {
+                    index: 2,
+                    term: 3,
+                    kind: EntryKind::Command(b"put a".to_vec()),
+                },
+            ])
+            .expect("append should succeed");
+        storage.truncate_log(2).expect("truncate should succeed");
+        storage
+            .append_log(vec![LogEntry {
+                index: 2,
+                term: 4,
+                kind: EntryKind::Command(b"put b".to_vec()),
+            }])
+            .expect("second append should succeed");
+        storage
+            .persist_hard_state(HardState {
+                current_term: 4,
+                voted_for: Some(1),
+                commit_index: 2,
+            })
+            .expect("hard state persist should succeed");
+        storage.sync().expect("sync should succeed");
+        drop(storage);
+
+        let storage = RaftStorage::open(&path).expect("storage should reopen");
+
+        assert_eq!(
+            storage.recovered().hard_state,
+            HardState {
+                current_term: 4,
+                voted_for: Some(1),
+                commit_index: 2,
+            }
+        );
+        assert_eq!(
+            storage.recovered().log,
+            vec![
+                LogEntry {
+                    index: 1,
+                    term: 3,
+                    kind: EntryKind::Noop,
+                },
+                LogEntry {
+                    index: 2,
+                    term: 4,
+                    kind: EntryKind::Command(b"put b".to_vec()),
+                },
+            ]
+        );
+
+        remove_test_file(&path);
+    }
+
+    fn test_path(test_name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after Unix epoch")
+            .as_nanos();
+        let file_name = format!("keel-raft-{test_name}-{}-{nanos}.wal", std::process::id());
+
+        std::env::temp_dir().join(file_name)
+    }
+
+    fn remove_test_file(path: &Path) {
+        let _ = std::fs::remove_file(path);
+    }
+}
