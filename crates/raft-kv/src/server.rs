@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use raft_core::{
@@ -7,9 +8,9 @@ use raft_core::{
 };
 use raft_storage::raft::{RaftStorage, RaftStorageError};
 use raft_transport::{
-    ClientKvCommand, ClientKvCommandOutcome, ClientKvOp, ClientReadIndexGet,
-    ClientReadIndexOutcome, GrpcPeerClient, KvCommandHandler, KvServiceError, PeerEnvelope,
-    PeerMessageHandler, PeerTransportError,
+    ChaosDecision, ChaosPolicy, ClientKvCommand, ClientKvCommandOutcome, ClientKvOp,
+    ClientReadIndexGet, ClientReadIndexOutcome, GrpcPeerClient, KvCommandHandler, KvServiceError,
+    PeerEnvelope, PeerMessageHandler, PeerTransportError,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -27,12 +28,19 @@ const DEFAULT_OUTBOX_CAPACITY: usize = 1024;
 /// while the remaining knobs tune the async driver around it. The defaults are
 /// suitable for tests and small clusters; production deployments may want a
 /// longer tick interval and larger channels.
+///
+/// `route_get_through_read_index` defaults to `true`: when the `Command`
+/// endpoint receives a `Get` operation, the driver serves it via the ReadIndex
+/// path so the read is linearizable. Set this to `false` to keep `Get`s on the
+/// log-backed Phase 2 baseline path, which is useful when benchmarking the two
+/// strategies head-to-head.
 #[derive(Clone, Debug)]
 pub struct RaftKvServerConfig {
     pub node_config: Config,
     pub tick_interval: Duration,
     pub inbox_capacity: usize,
     pub outbox_capacity: usize,
+    pub route_get_through_read_index: bool,
 }
 
 impl RaftKvServerConfig {
@@ -42,11 +50,17 @@ impl RaftKvServerConfig {
             tick_interval: DEFAULT_TICK_INTERVAL,
             inbox_capacity: DEFAULT_INBOX_CAPACITY,
             outbox_capacity: DEFAULT_OUTBOX_CAPACITY,
+            route_get_through_read_index: true,
         }
     }
 
     pub fn with_tick_interval(mut self, tick_interval: Duration) -> Self {
         self.tick_interval = tick_interval;
+        self
+    }
+
+    pub fn with_route_get_through_read_index(mut self, enabled: bool) -> Self {
+        self.route_get_through_read_index = enabled;
         self
     }
 }
@@ -152,9 +166,14 @@ struct PendingProposal {
     sender: oneshot::Sender<ClientKvCommandOutcome>,
 }
 
+enum PendingReadReply {
+    ReadIndex(oneshot::Sender<ClientReadIndexOutcome>),
+    Command(oneshot::Sender<ClientKvCommandOutcome>),
+}
+
 struct PendingRead {
     key: String,
-    sender: oneshot::Sender<ClientReadIndexOutcome>,
+    reply: PendingReadReply,
 }
 
 struct Driver {
@@ -168,6 +187,7 @@ struct Driver {
     next_read_id: ReadId,
     request_receiver: mpsc::Receiver<DriverRequest>,
     tick_interval: Duration,
+    route_get_through_read_index: bool,
 }
 
 impl RaftKvServer {
@@ -218,6 +238,7 @@ impl RaftKvServer {
             next_read_id: 1,
             request_receiver,
             tick_interval: config.tick_interval,
+            route_get_through_read_index: config.route_get_through_read_index,
         };
 
         let driver_handle = tokio::spawn(async move {
@@ -266,6 +287,26 @@ impl Driver {
                 let _ = ack.send(());
             }
             DriverRequest::ProposeCommand { command, reply } => {
+                if self.route_get_through_read_index {
+                    if let ClientKvOp::Get { key } = &command.op {
+                        let key_for_read = key.clone();
+                        let read_id = self.next_read_id;
+                        self.next_read_id += 1;
+
+                        self.pending_reads.insert(
+                            read_id,
+                            PendingRead {
+                                key: key_for_read,
+                                reply: PendingReadReply::Command(reply),
+                            },
+                        );
+
+                        let actions = self.node.step(Message::ReadIndexReq { id: read_id });
+                        self.process_actions(actions);
+                        return;
+                    }
+                }
+
                 let kv_command = KvCommand {
                     client_id: command.client_id,
                     sequence: command.sequence,
@@ -292,7 +333,7 @@ impl Driver {
                     read_id,
                     PendingRead {
                         key: request.key,
-                        sender: reply,
+                        reply: PendingReadReply::ReadIndex(reply),
                     },
                 );
 
@@ -398,17 +439,40 @@ impl Driver {
             let Some(pending) = self.pending_reads.remove(&read_id) else {
                 continue;
             };
-            let outcome = match read_result {
-                ReadIndexResult::Ready { index: _ } => ClientReadIndexOutcome::Value(
+
+            let resolved_value = match read_result {
+                ReadIndexResult::Ready { index: _ } => Some(
                     self.state_machine
                         .get(&pending.key)
                         .map(|value| value.to_vec()),
                 ),
-                ReadIndexResult::NotLeader { leader_id } => {
-                    ClientReadIndexOutcome::NotLeader { leader_id }
-                }
+                ReadIndexResult::NotLeader { .. } => None,
             };
-            let _ = pending.sender.send(outcome);
+            let not_leader_id = match read_result {
+                ReadIndexResult::NotLeader { leader_id } => Some(leader_id),
+                ReadIndexResult::Ready { .. } => None,
+            };
+
+            match pending.reply {
+                PendingReadReply::ReadIndex(read_index_sender) => {
+                    let outcome = match resolved_value {
+                        Some(read_value) => ClientReadIndexOutcome::Value(read_value),
+                        None => ClientReadIndexOutcome::NotLeader {
+                            leader_id: not_leader_id.unwrap_or(None),
+                        },
+                    };
+                    let _ = read_index_sender.send(outcome);
+                }
+                PendingReadReply::Command(command_sender) => {
+                    let outcome = match resolved_value {
+                        Some(read_value) => ClientKvCommandOutcome::Value(read_value),
+                        None => ClientKvCommandOutcome::NotLeader {
+                            leader_id: not_leader_id.unwrap_or(None),
+                        },
+                    };
+                    let _ = command_sender.send(outcome);
+                }
+            }
         }
     }
 }
@@ -529,6 +593,91 @@ pub async fn run_peer_outbox_link(mut outbox: PeerOutbox, peer_uri: String) {
                 eprintln!(
                     "raft-kv server: peer {} send failed, reconnecting: {error}",
                     outbox.peer_id
+                );
+                connection_is_alive = false;
+            }
+        }
+    }
+}
+
+const CHAOS_FORWARD_CHANNEL_CAPACITY: usize = 1024;
+
+/// Pump outbound peer envelopes into a remote `GrpcPeerClient`, but route each
+/// envelope through the supplied `ChaosPolicy` first.
+///
+/// The policy decides whether the envelope is dropped, delivered immediately,
+/// or delivered after a configurable delay. Delayed deliveries are scheduled
+/// on independent tokio tasks so the outbox channel never blocks; this also
+/// makes reordering observable (e.g. a 10 ms-delayed envelope can land after
+/// a later 5 ms-delayed envelope).
+pub async fn run_peer_outbox_link_with_chaos(
+    mut outbox: PeerOutbox,
+    peer_uri: String,
+    chaos_policy: Arc<dyn ChaosPolicy>,
+) {
+    let (forward_sender, forward_receiver) =
+        mpsc::channel::<PeerEnvelope>(CHAOS_FORWARD_CHANNEL_CAPACITY);
+    let forward_peer_id = outbox.peer_id;
+    let forwarder_handle = tokio::spawn(forward_envelopes_to_peer(
+        forward_receiver,
+        peer_uri.clone(),
+        forward_peer_id,
+    ));
+
+    while let Some(envelope) = outbox.receiver.recv().await {
+        match chaos_policy.decide(&envelope) {
+            ChaosDecision::Drop => {
+                continue;
+            }
+            ChaosDecision::Deliver => {
+                let _ = forward_sender.try_send(envelope);
+            }
+            ChaosDecision::DeliverAfter { delay } => {
+                let delayed_sender = forward_sender.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = delayed_sender.try_send(envelope);
+                });
+            }
+        }
+    }
+
+    drop(forward_sender);
+    let _ = forwarder_handle.await;
+}
+
+async fn forward_envelopes_to_peer(
+    mut incoming_envelopes: mpsc::Receiver<PeerEnvelope>,
+    peer_uri: String,
+    peer_id: NodeId,
+) {
+    let mut current_backoff = PEER_LINK_INITIAL_BACKOFF;
+
+    loop {
+        let mut peer_client = match GrpcPeerClient::connect(peer_uri.clone()).await {
+            Ok(connected_client) => {
+                current_backoff = PEER_LINK_INITIAL_BACKOFF;
+                connected_client
+            }
+            Err(error) => {
+                eprintln!(
+                    "raft-kv server: chaos link failed to connect to peer {peer_id} at {peer_uri}: {error}"
+                );
+                tokio::time::sleep(current_backoff).await;
+                current_backoff = (current_backoff * 2).min(PEER_LINK_MAX_BACKOFF);
+                continue;
+            }
+        };
+
+        let mut connection_is_alive = true;
+        while connection_is_alive {
+            let Some(envelope) = incoming_envelopes.recv().await else {
+                return;
+            };
+
+            if let Err(error) = peer_client.send(envelope).await {
+                eprintln!(
+                    "raft-kv server: chaos link peer {peer_id} send failed, reconnecting: {error}"
                 );
                 connection_is_alive = false;
             }

@@ -6,9 +6,11 @@ use std::sync::Arc;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status};
 
+mod chaos;
 mod cluster_config;
 mod kv_service;
 
+pub use chaos::{ChainedPolicy, ChaosDecision, ChaosPolicy, FixedDelay, NoChaos, PartitionPolicy};
 pub use cluster_config::{load_peers_toml, parse_peers_toml, ClusterConfigError};
 pub use kv_service::{
     client_command_from_proto, client_outcome_from_proto_response,
