@@ -2,6 +2,7 @@
 
 pub mod hard_state;
 pub mod raft;
+pub mod snapshot;
 pub mod wal;
 
 #[derive(Clone, Debug, Eq, PartialEq)]

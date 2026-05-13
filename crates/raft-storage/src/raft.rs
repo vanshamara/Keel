@@ -1,5 +1,6 @@
+use crate::snapshot::{SnapshotStore, SnapshotStoreError};
 use crate::wal::{Wal, WalError};
-use raft_core::{Action, EntryKind, HardState, LogEntry, LogIndex};
+use raft_core::{Action, EntryKind, HardState, LogEntry, LogIndex, Snapshot};
 use std::fmt;
 use std::path::Path;
 
@@ -23,6 +24,7 @@ pub enum RaftStorageRecord {
 pub struct RecoveredRaftState {
     pub hard_state: HardState,
     pub log: Vec<LogEntry>,
+    pub snapshot: Option<Snapshot>,
 }
 
 impl Default for RecoveredRaftState {
@@ -34,6 +36,7 @@ impl Default for RecoveredRaftState {
                 commit_index: 0,
             },
             log: Vec::new(),
+            snapshot: None,
         }
     }
 }
@@ -41,6 +44,8 @@ impl Default for RecoveredRaftState {
 #[derive(Debug)]
 pub enum RaftStorageError {
     Wal(WalError),
+    Snapshot(SnapshotStoreError),
+    SnapshotStoreUnavailable,
     Codec(RaftStorageCodecError),
     Replay(String),
 }
@@ -49,6 +54,10 @@ impl fmt::Display for RaftStorageError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RaftStorageError::Wal(error) => write!(formatter, "{error}"),
+            RaftStorageError::Snapshot(error) => write!(formatter, "{error}"),
+            RaftStorageError::SnapshotStoreUnavailable => {
+                write!(formatter, "snapshot store is not configured")
+            }
             RaftStorageError::Codec(error) => write!(formatter, "{error}"),
             RaftStorageError::Replay(reason) => {
                 write!(formatter, "Raft storage replay failed: {reason}")
@@ -61,6 +70,8 @@ impl std::error::Error for RaftStorageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             RaftStorageError::Wal(error) => Some(error),
+            RaftStorageError::Snapshot(error) => Some(error),
+            RaftStorageError::SnapshotStoreUnavailable => None,
             RaftStorageError::Codec(error) => Some(error),
             RaftStorageError::Replay(_) => None,
         }
@@ -70,6 +81,12 @@ impl std::error::Error for RaftStorageError {
 impl From<WalError> for RaftStorageError {
     fn from(error: WalError) -> Self {
         RaftStorageError::Wal(error)
+    }
+}
+
+impl From<SnapshotStoreError> for RaftStorageError {
+    fn from(error: SnapshotStoreError) -> Self {
+        RaftStorageError::Snapshot(error)
     }
 }
 
@@ -123,6 +140,7 @@ impl std::error::Error for RaftStorageCodecError {}
 #[derive(Debug)]
 pub struct RaftStorage {
     wal: Wal,
+    snapshot_store: Option<SnapshotStore>,
     recovered: RecoveredRaftState,
 }
 
@@ -131,7 +149,27 @@ impl RaftStorage {
         let wal = Wal::open(path)?;
         let recovered = replay_wal(&wal)?;
 
-        Ok(Self { wal, recovered })
+        Ok(Self {
+            wal,
+            snapshot_store: None,
+            recovered,
+        })
+    }
+
+    pub fn open_with_snapshot_dir(
+        wal_path: impl AsRef<Path>,
+        snapshot_directory: impl AsRef<Path>,
+    ) -> Result<Self, RaftStorageError> {
+        let wal = Wal::open(wal_path)?;
+        let snapshot_store = SnapshotStore::open(snapshot_directory)?;
+        let snapshot = snapshot_store.load_latest()?;
+        let recovered = replay_wal_after_snapshot(&wal, snapshot)?;
+
+        Ok(Self {
+            wal,
+            snapshot_store: Some(snapshot_store),
+            recovered,
+        })
     }
 
     pub fn recovered(&self) -> &RecoveredRaftState {
@@ -153,7 +191,7 @@ impl RaftStorage {
         };
 
         self.append_record(&record)?;
-        apply_append_log(&mut self.recovered.log, entries)?;
+        apply_append_log(&mut self.recovered, entries)?;
 
         Ok(())
     }
@@ -162,7 +200,7 @@ impl RaftStorage {
         let record = RaftStorageRecord::TruncateLog { from };
 
         self.append_record(&record)?;
-        apply_truncate_log(&mut self.recovered.log, from);
+        apply_truncate_log(&mut self.recovered, from);
 
         Ok(())
     }
@@ -205,6 +243,18 @@ impl RaftStorage {
 
     pub fn sync(&mut self) -> Result<(), RaftStorageError> {
         self.wal.sync()?;
+
+        Ok(())
+    }
+
+    pub fn save_snapshot(&mut self, snapshot: Snapshot) -> Result<(), RaftStorageError> {
+        let snapshot_store = self
+            .snapshot_store
+            .as_ref()
+            .ok_or(RaftStorageError::SnapshotStoreUnavailable)?;
+
+        snapshot_store.save(&snapshot)?;
+        install_snapshot(&mut self.recovered, snapshot);
 
         Ok(())
     }
@@ -284,7 +334,17 @@ pub fn decode_record(bytes: &[u8]) -> Result<RaftStorageRecord, RaftStorageCodec
 }
 
 fn replay_wal(wal: &Wal) -> Result<RecoveredRaftState, RaftStorageError> {
-    let mut recovered = RecoveredRaftState::default();
+    replay_wal_after_snapshot(wal, None)
+}
+
+fn replay_wal_after_snapshot(
+    wal: &Wal,
+    snapshot: Option<Snapshot>,
+) -> Result<RecoveredRaftState, RaftStorageError> {
+    let mut recovered = RecoveredRaftState {
+        snapshot,
+        ..RecoveredRaftState::default()
+    };
 
     for wal_record in wal.records() {
         let record = decode_record(&wal_record.data)?;
@@ -303,10 +363,10 @@ fn apply_record(
             recovered.hard_state = hard_state;
         }
         RaftStorageRecord::AppendLog { entries } => {
-            apply_append_log(&mut recovered.log, entries)?;
+            apply_append_log(recovered, entries)?;
         }
         RaftStorageRecord::TruncateLog { from } => {
-            apply_truncate_log(&mut recovered.log, from);
+            apply_truncate_log(recovered, from);
         }
     }
 
@@ -314,19 +374,27 @@ fn apply_record(
 }
 
 fn apply_append_log(
-    log: &mut Vec<LogEntry>,
+    recovered: &mut RecoveredRaftState,
     entries: Vec<LogEntry>,
 ) -> Result<(), RaftStorageError> {
     for entry in entries {
-        let expected_index = log.len() as u64 + 1;
+        let snapshot_index = snapshot_index(recovered);
 
-        if entry.index == expected_index {
-            log.push(entry);
+        if entry.index <= snapshot_index {
             continue;
         }
 
-        if entry.index <= log.len() as u64 {
-            let existing = &log[(entry.index - 1) as usize];
+        let expected_index = last_recovered_log_index(recovered) + 1;
+
+        if entry.index == expected_index {
+            recovered.log.push(entry);
+            continue;
+        }
+
+        if entry.index < expected_index {
+            let position = (entry.index - snapshot_index - 1) as usize;
+            let existing = &recovered.log[position];
+
             if existing == &entry {
                 continue;
             }
@@ -341,16 +409,39 @@ fn apply_append_log(
     Ok(())
 }
 
-fn apply_truncate_log(log: &mut Vec<LogEntry>, from: LogIndex) {
-    if from == 0 {
-        log.clear();
+fn apply_truncate_log(recovered: &mut RecoveredRaftState, from: LogIndex) {
+    let snapshot_index = snapshot_index(recovered);
+
+    if from <= snapshot_index + 1 {
+        recovered.log.clear();
         return;
     }
 
-    let keep = from.saturating_sub(1) as usize;
-    if keep < log.len() {
-        log.truncate(keep);
+    let keep = from.saturating_sub(snapshot_index + 1) as usize;
+    if keep < recovered.log.len() {
+        recovered.log.truncate(keep);
     }
+}
+
+fn install_snapshot(recovered: &mut RecoveredRaftState, snapshot: Snapshot) {
+    let last_included_index = snapshot.metadata.last_included_index;
+
+    recovered
+        .log
+        .retain(|entry| entry.index > last_included_index);
+    recovered.snapshot = Some(snapshot);
+}
+
+fn snapshot_index(recovered: &RecoveredRaftState) -> LogIndex {
+    recovered
+        .snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.metadata.last_included_index)
+        .unwrap_or(0)
+}
+
+fn last_recovered_log_index(recovered: &RecoveredRaftState) -> LogIndex {
+    snapshot_index(recovered) + recovered.log.len() as u64
 }
 
 fn write_hard_state(output: &mut Vec<u8>, hard_state: &HardState) {
@@ -502,7 +593,7 @@ impl<'a> RecordReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use raft_core::{Config, Message, Node, ProposalResult};
+    use raft_core::{Config, Message, Node, ProposalResult, SnapshotMetadata};
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -699,6 +790,88 @@ mod tests {
     }
 
     #[test]
+    fn storage_loads_latest_snapshot_before_replaying_wal() {
+        let wal_path = test_path("snapshot_replay");
+        let snapshot_path = test_directory("snapshot_replay");
+        let mut storage =
+            RaftStorage::open_with_snapshot_dir(&wal_path, &snapshot_path).expect("storage opens");
+
+        storage
+            .append_log(vec![
+                LogEntry {
+                    index: 1,
+                    term: 1,
+                    kind: EntryKind::Noop,
+                },
+                LogEntry {
+                    index: 2,
+                    term: 1,
+                    kind: EntryKind::Command(b"set a".to_vec()),
+                },
+                LogEntry {
+                    index: 3,
+                    term: 2,
+                    kind: EntryKind::Command(b"set b".to_vec()),
+                },
+            ])
+            .expect("append should succeed");
+        storage
+            .persist_hard_state(HardState {
+                current_term: 2,
+                voted_for: Some(1),
+                commit_index: 3,
+            })
+            .expect("hard state persist should succeed");
+        storage
+            .save_snapshot(Snapshot::new(
+                SnapshotMetadata {
+                    last_included_index: 2,
+                    last_included_term: 1,
+                },
+                b"kv snapshot".to_vec(),
+            ))
+            .expect("snapshot should save");
+        storage.sync().expect("sync should succeed");
+        drop(storage);
+
+        let reopened_storage = RaftStorage::open_with_snapshot_dir(&wal_path, &snapshot_path)
+            .expect("storage should reopen");
+        let recovered_snapshot = reopened_storage
+            .recovered()
+            .snapshot
+            .as_ref()
+            .expect("snapshot should recover");
+
+        assert_eq!(
+            recovered_snapshot.metadata,
+            SnapshotMetadata {
+                last_included_index: 2,
+                last_included_term: 1,
+            }
+        );
+        assert_eq!(recovered_snapshot.data, b"kv snapshot".to_vec());
+        assert_eq!(
+            reopened_storage.recovered().hard_state,
+            HardState {
+                current_term: 2,
+                voted_for: Some(1),
+                commit_index: 3,
+            }
+        );
+        assert_eq!(
+            reopened_storage.recovered().log,
+            vec![LogEntry {
+                index: 3,
+                term: 2,
+                kind: EntryKind::Command(b"set b".to_vec()),
+            }]
+        );
+
+        remove_test_file(&wal_path);
+        remove_test_directory(&snapshot_path);
+    }
+
+    #[test]
     fn storage_tracks_unsynced_persistence_actions_until_sync() {
         let path = test_path("storage_dirty_tracking");
         let mut storage = RaftStorage::open(&path).expect("storage should open");
@@ -786,7 +959,21 @@ mod tests {
         std::env::temp_dir().join(file_name)
     }
 
+    fn test_directory(test_name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after Unix epoch")
+            .as_nanos();
+        let directory_name = format!("keel-raft-{test_name}-{}-{nanos}", std::process::id());
+
+        std::env::temp_dir().join(directory_name)
+    }
+
     fn remove_test_file(path: &Path) {
         let _ = std::fs::remove_file(path);
+    }
+
+    fn remove_test_directory(path: &Path) {
+        let _ = std::fs::remove_dir_all(path);
     }
 }
