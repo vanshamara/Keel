@@ -1,0 +1,228 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use raft_core::{Config, NodeId};
+use raft_kv::server::{PeerOutbox, RaftKvServer, RaftKvServerConfig, SpawnedServer};
+use raft_storage::raft::RaftStorage;
+use raft_transport::{
+    ClientKvCommand, ClientKvCommandOutcome, ClientKvOp, ClientReadIndexGet,
+    ClientReadIndexOutcome, KvCommandHandler, PeerMessageHandler,
+};
+use tempfile::TempDir;
+use tokio::task::JoinHandle;
+
+const COMMAND_DEADLINE: Duration = Duration::from_secs(10);
+const READ_DEADLINE: Duration = Duration::from_secs(10);
+const ROUTE_RETRY_DELAY: Duration = Duration::from_millis(20);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_node_cluster_routes_put_and_read_index_through_elected_leader() {
+    let cluster = TestCluster::spawn(vec![1, 2, 3]).await;
+
+    let put_outcome = cluster_put(&cluster.servers, 42, 1, "city", b"seattle").await;
+    assert!(
+        matches!(put_outcome, ClientKvCommandOutcome::Value(None)),
+        "first put should report no previous value, got {put_outcome:?}"
+    );
+
+    let read_outcome = cluster_read_index_get(&cluster.servers, "city").await;
+    match read_outcome {
+        ClientReadIndexOutcome::Value(value) => {
+            assert_eq!(value, Some(b"seattle".to_vec()));
+        }
+        other => panic!("expected value response, got {other:?}"),
+    }
+
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicate_client_sequence_returns_cached_previous_value_through_driver() {
+    let cluster = TestCluster::spawn(vec![1, 2, 3]).await;
+
+    let first_put = cluster_put(&cluster.servers, 7, 1, "lock", b"first").await;
+    assert!(
+        matches!(first_put, ClientKvCommandOutcome::Value(None)),
+        "first put should report no previous value, got {first_put:?}"
+    );
+
+    let duplicate_put = cluster_put(&cluster.servers, 7, 1, "lock", b"second").await;
+    assert!(
+        matches!(duplicate_put, ClientKvCommandOutcome::Value(None)),
+        "duplicate put with stale sequence should re-serve the cached result, got {duplicate_put:?}"
+    );
+
+    let read_outcome = cluster_read_index_get(&cluster.servers, "lock").await;
+    match read_outcome {
+        ClientReadIndexOutcome::Value(value) => {
+            assert_eq!(value, Some(b"first".to_vec()));
+        }
+        other => panic!("expected value response, got {other:?}"),
+    }
+
+    cluster.shutdown().await;
+}
+
+struct TestCluster {
+    servers: Vec<RaftKvServer>,
+    driver_handles: Vec<JoinHandle<()>>,
+    forwarder_handles: Vec<JoinHandle<()>>,
+    _storage_dirs: Vec<TempDir>,
+}
+
+impl TestCluster {
+    async fn spawn(node_ids: Vec<NodeId>) -> Self {
+        let mut storage_dirs: Vec<TempDir> = Vec::with_capacity(node_ids.len());
+        let mut spawned_servers: Vec<SpawnedServer> = Vec::with_capacity(node_ids.len());
+
+        for node_id in &node_ids {
+            let storage_dir = TempDir::new().expect("temp dir should be created");
+            let wal_path = storage_dir.path().join("wal");
+            let snapshot_dir = storage_dir.path().join("snapshots");
+            std::fs::create_dir_all(&snapshot_dir).expect("snapshot directory should be created");
+
+            let storage = RaftStorage::open_with_snapshot_dir(&wal_path, &snapshot_dir)
+                .expect("raft storage should open");
+
+            let node_config = Config::new(*node_id, node_ids.clone());
+            let server_config =
+                RaftKvServerConfig::new(node_config).with_tick_interval(Duration::from_millis(5));
+
+            let spawned = RaftKvServer::spawn(server_config, storage).expect("server should spawn");
+
+            storage_dirs.push(storage_dir);
+            spawned_servers.push(spawned);
+        }
+
+        let servers: Vec<RaftKvServer> = spawned_servers
+            .iter()
+            .map(|spawned| spawned.server.clone())
+            .collect();
+        let server_by_id: HashMap<NodeId, RaftKvServer> = servers
+            .iter()
+            .map(|server| (server.node_id(), server.clone()))
+            .collect();
+        let server_lookup = Arc::new(server_by_id);
+
+        let mut driver_handles = Vec::with_capacity(spawned_servers.len());
+        let mut forwarder_handles = Vec::new();
+
+        for spawned in spawned_servers {
+            driver_handles.push(spawned.driver_handle);
+
+            for outbox in spawned.peer_outboxes {
+                let server_lookup = Arc::clone(&server_lookup);
+                forwarder_handles.push(tokio::spawn(forward_peer_outbox(outbox, server_lookup)));
+            }
+        }
+
+        Self {
+            servers,
+            driver_handles,
+            forwarder_handles,
+            _storage_dirs: storage_dirs,
+        }
+    }
+
+    async fn shutdown(self) {
+        for handle in self.forwarder_handles {
+            handle.abort();
+        }
+        for handle in self.driver_handles {
+            handle.abort();
+        }
+    }
+}
+
+async fn forward_peer_outbox(
+    mut outbox: PeerOutbox,
+    server_by_id: Arc<HashMap<NodeId, RaftKvServer>>,
+) {
+    while let Some(envelope) = outbox.receiver.recv().await {
+        let Some(destination_server) = server_by_id.get(&envelope.to) else {
+            continue;
+        };
+        let _ = destination_server.handle_peer_message(envelope).await;
+    }
+}
+
+async fn cluster_put(
+    servers: &[RaftKvServer],
+    client_id: u64,
+    sequence: u64,
+    key: &str,
+    value: &[u8],
+) -> ClientKvCommandOutcome {
+    let command = ClientKvCommand {
+        client_id,
+        sequence,
+        op: ClientKvOp::Put {
+            key: key.to_owned(),
+            value: value.to_vec(),
+        },
+    };
+
+    let deadline = Instant::now() + COMMAND_DEADLINE;
+    let mut target_index: usize = 0;
+
+    loop {
+        let target_server = &servers[target_index];
+        let outcome = target_server
+            .handle_command(command.clone())
+            .await
+            .expect("driver should respond to client command");
+
+        match outcome {
+            ClientKvCommandOutcome::NotLeader { leader_id } => {
+                target_index = follow_leader_hint(servers, leader_id, target_index);
+                if Instant::now() >= deadline {
+                    panic!("cluster did not converge on a leader before deadline");
+                }
+                tokio::time::sleep(ROUTE_RETRY_DELAY).await;
+            }
+            other => return other,
+        }
+    }
+}
+
+async fn cluster_read_index_get(servers: &[RaftKvServer], key: &str) -> ClientReadIndexOutcome {
+    let deadline = Instant::now() + READ_DEADLINE;
+    let mut target_index: usize = 0;
+
+    loop {
+        let target_server = &servers[target_index];
+        let outcome = target_server
+            .handle_read_index_get(ClientReadIndexGet {
+                key: key.to_owned(),
+                read_id: 0,
+            })
+            .await
+            .expect("driver should respond to read-index request");
+
+        match outcome {
+            ClientReadIndexOutcome::NotLeader { leader_id } => {
+                target_index = follow_leader_hint(servers, leader_id, target_index);
+                if Instant::now() >= deadline {
+                    panic!("read-index never reached a leader before deadline");
+                }
+                tokio::time::sleep(ROUTE_RETRY_DELAY).await;
+            }
+            other => return other,
+        }
+    }
+}
+
+fn follow_leader_hint(
+    servers: &[RaftKvServer],
+    leader_id: Option<NodeId>,
+    current_index: usize,
+) -> usize {
+    if let Some(hint) = leader_id {
+        if let Some(found) = servers.iter().position(|server| server.node_id() == hint) {
+            return found;
+        }
+    }
+
+    (current_index + 1) % servers.len()
+}

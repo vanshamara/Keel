@@ -3,6 +3,8 @@
 use raft_core::{EntryKind, LogEntry, LogIndex, Snapshot};
 use std::collections::BTreeMap;
 
+pub mod server;
+
 pub type ClientId = u64;
 pub type Sequence = u64;
 
