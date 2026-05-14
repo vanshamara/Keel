@@ -8,10 +8,12 @@ pub mod viz;
 pub mod wgl;
 
 pub use brute_force::{brute_force_check, brute_force_check_history};
+pub use composition::{check_p_compositional, group_by_key, KeyedInput};
 pub use history::{
     history_from_json, history_to_json, HistoryOperation, Operation, OperationStatus,
 };
 pub use models::Model;
+pub use wgl::{check as wgl_check, check_operations as wgl_check_operations, WglError};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Verdict {
