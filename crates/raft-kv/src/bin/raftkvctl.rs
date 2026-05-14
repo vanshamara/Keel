@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -348,9 +349,36 @@ fn print_configuration_snapshot(snapshot: &raft_transport::ClusterConfigurationS
     }
     println!("learners: {:?}", snapshot.learners);
     println!("addresses:");
-    for (id, uri) in &snapshot.addresses {
+    for (id, uri) in visible_configuration_addresses(snapshot) {
         println!("  {id} -> {uri}");
     }
+}
+
+fn visible_configuration_addresses(
+    snapshot: &raft_transport::ClusterConfigurationSnapshot,
+) -> Vec<(NodeId, &String)> {
+    let active_nodes = active_configuration_node_ids(snapshot);
+    snapshot
+        .addresses
+        .iter()
+        .filter_map(|(id, uri)| {
+            if active_nodes.contains(id) {
+                Some((*id, uri))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn active_configuration_node_ids(
+    snapshot: &raft_transport::ClusterConfigurationSnapshot,
+) -> BTreeSet<NodeId> {
+    let mut active_nodes = BTreeSet::new();
+    active_nodes.extend(snapshot.voters.iter().copied());
+    active_nodes.extend(snapshot.voters_outgoing.iter().copied());
+    active_nodes.extend(snapshot.learners.iter().copied());
+    active_nodes
 }
 
 async fn submit_command_with_retry(
@@ -734,4 +762,44 @@ fn derive_unique_id() -> u64 {
     let process_id = std::process::id() as u64;
 
     now_nanos ^ process_id.wrapping_shl(32)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[test]
+    fn visible_configuration_addresses_omit_removed_nodes() {
+        let snapshot = raft_transport::ClusterConfigurationSnapshot {
+            voters: vec![1, 2, 3, 4],
+            voters_outgoing: Vec::new(),
+            learners: vec![6],
+            addresses: BTreeMap::from([
+                (1, "http://node1".to_owned()),
+                (2, "http://node2".to_owned()),
+                (3, "http://node3".to_owned()),
+                (4, "http://node4".to_owned()),
+                (5, "http://removed-node5".to_owned()),
+                (6, "http://learner6".to_owned()),
+            ]),
+        };
+
+        let visible_addresses: Vec<(NodeId, String)> = visible_configuration_addresses(&snapshot)
+            .into_iter()
+            .map(|(id, uri)| (id, uri.clone()))
+            .collect();
+
+        assert_eq!(
+            visible_addresses,
+            vec![
+                (1, "http://node1".to_owned()),
+                (2, "http://node2".to_owned()),
+                (3, "http://node3".to_owned()),
+                (4, "http://node4".to_owned()),
+                (6, "http://learner6".to_owned()),
+            ]
+        );
+    }
 }

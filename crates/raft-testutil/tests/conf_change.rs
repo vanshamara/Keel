@@ -277,8 +277,8 @@ fn second_conf_change_proposal_is_rejected_while_first_is_in_flight() {
 }
 
 /// Compile-time invalid changes are rejected without a log entry being
-/// written: promoting a node that is not a learner, or removing one that
-/// is not in the configuration at all.
+/// written: promoting a node that is not a learner, removing one that is
+/// not in the configuration, or removing the final voter.
 #[test]
 fn invalid_conf_change_proposals_are_rejected_without_log_entry() {
     let (mut cluster, leader) =
@@ -322,6 +322,33 @@ fn invalid_conf_change_proposals_are_rejected_without_log_entry() {
             .iter()
             .all(|entry| !matches!(entry.kind, raft_core::EntryKind::ConfChange(_))),
         "no ConfChange entry should be appended for rejected proposals"
+    );
+
+    let (mut single_node_cluster, single_leader) =
+        cluster_with_leader(vec![1], Configuration::single([1]));
+    let remove_last_voter =
+        single_node_cluster.propose_conf_change(ConfChangeSpec::Remove { id: 1 }, 1);
+    assert!(matches!(
+        remove_last_voter,
+        Some(ProposalResult::ConfChangeRejected {
+            reason: ConfChangeRejection::WouldRemoveLastVoter
+        })
+    ));
+
+    let single_node_log = single_node_cluster.node(single_leader).unwrap().log();
+    assert!(
+        single_node_log
+            .iter()
+            .all(|entry| !matches!(entry.kind, raft_core::EntryKind::ConfChange(_))),
+        "removing the last voter must be rejected before a ConfChange entry is appended"
+    );
+    assert!(
+        single_node_cluster
+            .node(single_leader)
+            .unwrap()
+            .configuration()
+            .is_voter(single_leader),
+        "the only node must remain a voter after the rejected change"
     );
 }
 

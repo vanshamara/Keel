@@ -273,6 +273,9 @@ fn compile_conf_change(
             }
             let mut voters = current.voters().clone();
             voters.remove(id);
+            if voters.is_empty() {
+                return Err(ConfChangeRejection::WouldRemoveLastVoter);
+            }
             let mut learners = current.learners().clone();
             learners.remove(id);
             Ok((
@@ -534,6 +537,8 @@ pub enum ConfChangeRejection {
     NotInConfig,
     /// The target node id is already a voter.
     AlreadyVoter,
+    /// Removing this node would leave the Raft group with no voters.
+    WouldRemoveLastVoter,
 }
 
 /// Completion state for a ReadIndex request submitted to the local node.

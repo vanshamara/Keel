@@ -4,18 +4,18 @@
 
 Keel is a small Raft-backed key-value store written in Rust.
 
-The goal is not to hide the hard parts. The goal is to make them easy to
-inspect: elections, log replication, durable recovery, linearizable reads,
-snapshots, real gRPC traffic, and a checker that can reject bad histories.
+It is built to make the hard parts visible: elections, log replication,
+durable recovery, linearizable reads, snapshots, gRPC traffic, membership
+changes, and history checking.
 
-It also supports Raft membership changes with learners and joint consensus.
+For a short paper-style overview, see [docs/PAPER.md](docs/PAPER.md).
 
-## What Is Built
+## What Is Inside
 
 - `raft-core`: pure synchronous Raft state machine. No async, no file I/O, no
   wall clock. `Node::step` and `Node::tick` return actions for the driver.
-- `raft-kv`: in-memory KV state machine with `Get`, `Put`, `Delete`, single-key
-  `CAS`, client deduplication, snapshots, and recovery.
+- `raft-kv`: KV state machine, server, CLI, deduplication, snapshots, and
+  recovery.
 - `raft-storage`: CRC32-framed WAL, redb hard state, atomic snapshot blobs, and
   restart replay.
 - `raft-transport`: tonic gRPC peer and client services, `peers.toml`
@@ -78,10 +78,10 @@ raft-storage    WAL, hard state, snapshots
 ```
 
 The key rule is simple: `raft-core` decides what should happen, but never does
-I/O itself. The server driver persists, sends messages, applies entries, and
-notifies clients in the order returned by the core.
+I/O itself. The driver persists data, sends messages, applies entries, and
+wakes clients in the order returned by the core.
 
-## Safety Work
+## Safety Checks
 
 - Election safety with PreVote and one vote per term.
 - Log matching with prev-log checks and conflict-term backtracking.
@@ -92,6 +92,27 @@ notifies clients in the order returned by the core.
 - Snapshot catch-up for lagging followers.
 - Dedup state stored in snapshots so retries stay safe after restart.
 - Linearizability checker run against recorded chaos histories.
+
+| Feature | Implemented | Tested By |
+| --- | --- | --- |
+| Election safety | Yes | deterministic simulator |
+| Figure 8 commit rule | Yes | direct Raft core test |
+| ReadIndex | Yes | stale-read refusal tests |
+| WAL recovery | Yes | restart tests |
+| Snapshots | Yes | catch-up and recovery tests |
+| Joint consensus | Yes | membership tests and Docker demo |
+| Linearizability checker | Yes | stale-history and chaos-history tests |
+
+## What I Learned
+
+- Persist before visibility. A vote, append, or client response is not real
+  until the durable state is updated.
+- Snapshots need more than key-value data. The dedup table and Raft metadata
+  have to survive compaction too.
+- A leader cannot trust itself for reads. ReadIndex makes an old partitioned
+  leader prove it still has quorum.
+- Joint consensus is delicate. Removed voters need the final config entry so
+  they do not stay stuck in the old world.
 
 ## Demos
 
@@ -104,13 +125,13 @@ bash docker/run_container_failure_quorum.sh
 bash docker/run_membership_demo.sh
 ```
 
-See [docs/DEMO.md](docs/DEMO.md) for the short recording script.
+See [docs/DEMO.md](docs/DEMO.md) for a short recording path.
 
 ## Benchmarks
 
-Current local numbers and the etcd comparison live in
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md). They are local Docker Desktop
-baselines, not production claims.
+Current local numbers and the etcd comparison are in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md). They are Docker Desktop baselines,
+not production claims.
 
 Recent mixed workload result:
 
@@ -120,9 +141,9 @@ Recent mixed workload result:
 - 67.87 ops/sec
 - p99 latency: 231.809 ms
 
-The project is honest about the slow parts. Writes wait for Raft and durable
-storage. Mixed workloads make reads and writes share the same driver path. The
-read-only workload is the cleanest signal for ReadIndex cost.
+Writes wait for Raft and durable storage. Mixed workloads make reads and writes
+share the same driver path. The read-only workload is the cleanest signal for
+ReadIndex cost.
 
 ## Out Of Scope
 
@@ -132,8 +153,7 @@ read-only workload is the cleanest signal for ReadIndex cost.
 - Watches, scans, and prefix APIs.
 - Production tuning against etcd.
 
-These are real projects by themselves. Keel keeps the first release focused on
-one understandable Raft group.
+Keel keeps the first release focused on one understandable Raft group.
 
 ## Repository Layout
 

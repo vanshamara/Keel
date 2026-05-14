@@ -348,6 +348,9 @@ fn conf_change_rejection_to_proto(
         ConfChangeRejection::NoOp => proto::kv::ConfChangeRejectionReason::NoOp,
         ConfChangeRejection::NotInConfig => proto::kv::ConfChangeRejectionReason::NotInConfig,
         ConfChangeRejection::AlreadyVoter => proto::kv::ConfChangeRejectionReason::AlreadyVoter,
+        ConfChangeRejection::WouldRemoveLastVoter => {
+            proto::kv::ConfChangeRejectionReason::WouldRemoveLastVoter
+        }
     }
 }
 
@@ -359,6 +362,9 @@ fn conf_change_rejection_from_proto(reason: i32) -> Result<ConfChangeRejection, 
         proto::kv::ConfChangeRejectionReason::NoOp => ConfChangeRejection::NoOp,
         proto::kv::ConfChangeRejectionReason::NotInConfig => ConfChangeRejection::NotInConfig,
         proto::kv::ConfChangeRejectionReason::AlreadyVoter => ConfChangeRejection::AlreadyVoter,
+        proto::kv::ConfChangeRejectionReason::WouldRemoveLastVoter => {
+            ConfChangeRejection::WouldRemoveLastVoter
+        }
     })
 }
 

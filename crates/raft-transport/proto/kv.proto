@@ -119,6 +119,7 @@ enum ConfChangeRejectionReason {
   NO_OP = 1;
   NOT_IN_CONFIG = 2;
   ALREADY_VOTER = 3;
+  WOULD_REMOVE_LAST_VOTER = 4;
 }
 
 message GetConfigurationRequest {}
