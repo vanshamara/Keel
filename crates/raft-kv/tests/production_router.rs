@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use raft_core::{Config, NodeId};
+use raft_core::{Config, Configuration, NodeId};
 use raft_kv::server::{PeerOutbox, RaftKvServer, RaftKvServerConfig, SpawnedServer};
 use raft_storage::raft::RaftStorage;
 use raft_transport::{
@@ -115,8 +115,9 @@ impl TestCluster {
             let storage = RaftStorage::open_with_snapshot_dir(&wal_path, &snapshot_dir)
                 .expect("raft storage should open");
 
-            let node_config = Config::new(*node_id, node_ids.clone());
-            let server_config = RaftKvServerConfig::new(node_config)
+            let node_config = Config::new(*node_id);
+            let configuration = Configuration::single(node_ids.clone());
+            let server_config = RaftKvServerConfig::new(node_config, configuration)
                 .with_tick_interval(Duration::from_millis(5))
                 .with_route_get_through_read_index(route_get_through_read_index);
 

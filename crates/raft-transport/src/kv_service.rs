@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use raft_core::{NodeId, ReadId};
+use raft_core::{ConfChangeRejection, ConfChangeSpec, LogIndex, NodeId, ReadId};
 use tonic::{Request, Response, Status};
 
 use crate::proto;
@@ -57,6 +57,29 @@ pub enum ClientReadIndexOutcome {
     NotLeader { leader_id: Option<NodeId> },
 }
 
+/// Decoded `ProposeConfChange` request from a client.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClientConfChangeProposal {
+    pub spec: ConfChangeSpec,
+}
+
+/// Outcome of a `ProposeConfChange` RPC.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ClientConfChangeOutcome {
+    Committed { log_index: LogIndex },
+    NotLeader { leader_id: Option<NodeId> },
+    Rejected { reason: ConfChangeRejection },
+}
+
+/// Decoded `GetConfiguration` snapshot response.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClusterConfigurationSnapshot {
+    pub voters: Vec<NodeId>,
+    pub voters_outgoing: Vec<NodeId>,
+    pub learners: Vec<NodeId>,
+    pub addresses: std::collections::BTreeMap<NodeId, String>,
+}
+
 #[derive(Debug)]
 pub enum KvServiceError {
     MissingPayload,
@@ -106,6 +129,15 @@ pub trait KvCommandHandler: Send + Sync + 'static {
         &self,
         request: ClientReadIndexGet,
     ) -> Result<ClientReadIndexOutcome, KvServiceError>;
+
+    async fn handle_propose_conf_change(
+        &self,
+        proposal: ClientConfChangeProposal,
+    ) -> Result<ClientConfChangeOutcome, KvServiceError>;
+
+    async fn handle_get_configuration(
+        &self,
+    ) -> Result<ClusterConfigurationSnapshot, KvServiceError>;
 }
 
 /// gRPC adapter that decodes incoming `Kv` service requests and forwards them
@@ -175,6 +207,159 @@ where
             read_outcome,
         )))
     }
+
+    async fn propose_conf_change(
+        &self,
+        request: Request<proto::kv::ProposeConfChangeRequest>,
+    ) -> Result<Response<proto::kv::ProposeConfChangeResponse>, Status> {
+        let proposal = conf_change_proposal_from_proto(request.into_inner())
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+
+        let outcome = self
+            .handler
+            .handle_propose_conf_change(proposal)
+            .await
+            .map_err(handler_error_to_status)?;
+
+        Ok(Response::new(proto_response_from_conf_change_outcome(
+            outcome,
+        )))
+    }
+
+    async fn get_configuration(
+        &self,
+        _request: Request<proto::kv::GetConfigurationRequest>,
+    ) -> Result<Response<proto::kv::GetConfigurationResponse>, Status> {
+        let snapshot = self
+            .handler
+            .handle_get_configuration()
+            .await
+            .map_err(handler_error_to_status)?;
+
+        Ok(Response::new(proto::kv::GetConfigurationResponse {
+            voters: snapshot.voters,
+            voters_outgoing: snapshot.voters_outgoing,
+            learners: snapshot.learners,
+            addresses: snapshot.addresses.into_iter().collect(),
+        }))
+    }
+}
+
+/// Convert the wire-level proposal into a domain `ConfChangeSpec`. Returns
+/// `MissingPayload` when the request omits its `spec` oneof.
+pub fn conf_change_proposal_from_proto(
+    request: proto::kv::ProposeConfChangeRequest,
+) -> Result<ClientConfChangeProposal, KvServiceError> {
+    let spec = request.spec.ok_or(KvServiceError::MissingPayload)?;
+    let spec = match spec {
+        proto::kv::propose_conf_change_request::Spec::AddLearner(add) => {
+            ConfChangeSpec::AddLearner {
+                id: add.id,
+                address: add.address,
+            }
+        }
+        proto::kv::propose_conf_change_request::Spec::Promote(promote) => {
+            ConfChangeSpec::Promote { id: promote.id }
+        }
+        proto::kv::propose_conf_change_request::Spec::Remove(remove) => {
+            ConfChangeSpec::Remove { id: remove.id }
+        }
+    };
+    Ok(ClientConfChangeProposal { spec })
+}
+
+/// Encode a client `ConfChangeSpec` into the wire-level request shape.
+pub fn proto_request_from_conf_change_proposal(
+    proposal: ClientConfChangeProposal,
+) -> proto::kv::ProposeConfChangeRequest {
+    let spec = match proposal.spec {
+        ConfChangeSpec::AddLearner { id, address } => {
+            proto::kv::propose_conf_change_request::Spec::AddLearner(proto::kv::AddLearnerSpec {
+                id,
+                address,
+            })
+        }
+        ConfChangeSpec::Promote { id } => {
+            proto::kv::propose_conf_change_request::Spec::Promote(proto::kv::PromoteSpec { id })
+        }
+        ConfChangeSpec::Remove { id } => {
+            proto::kv::propose_conf_change_request::Spec::Remove(proto::kv::RemoveSpec { id })
+        }
+    };
+    proto::kv::ProposeConfChangeRequest { spec: Some(spec) }
+}
+
+fn proto_response_from_conf_change_outcome(
+    outcome: ClientConfChangeOutcome,
+) -> proto::kv::ProposeConfChangeResponse {
+    let result = match outcome {
+        ClientConfChangeOutcome::Committed { log_index } => {
+            proto::kv::propose_conf_change_response::Result::Committed(
+                proto::kv::ConfChangeCommitted { log_index },
+            )
+        }
+        ClientConfChangeOutcome::NotLeader { leader_id } => {
+            proto::kv::propose_conf_change_response::Result::NotLeader(proto::kv::KvNotLeader {
+                leader_id,
+            })
+        }
+        ClientConfChangeOutcome::Rejected { reason } => {
+            proto::kv::propose_conf_change_response::Result::Rejected(
+                proto::kv::ConfChangeRejected {
+                    reason: conf_change_rejection_to_proto(reason) as i32,
+                },
+            )
+        }
+    };
+    proto::kv::ProposeConfChangeResponse {
+        result: Some(result),
+    }
+}
+
+/// Decode a wire-level `ProposeConfChangeResponse` into the domain outcome.
+pub fn client_outcome_from_proto_conf_change_response(
+    response: proto::kv::ProposeConfChangeResponse,
+) -> Result<ClientConfChangeOutcome, KvServiceError> {
+    let result = response.result.ok_or(KvServiceError::MissingPayload)?;
+    Ok(match result {
+        proto::kv::propose_conf_change_response::Result::Committed(committed) => {
+            ClientConfChangeOutcome::Committed {
+                log_index: committed.log_index,
+            }
+        }
+        proto::kv::propose_conf_change_response::Result::NotLeader(not_leader) => {
+            ClientConfChangeOutcome::NotLeader {
+                leader_id: not_leader.leader_id,
+            }
+        }
+        proto::kv::propose_conf_change_response::Result::Rejected(rejected) => {
+            ClientConfChangeOutcome::Rejected {
+                reason: conf_change_rejection_from_proto(rejected.reason)?,
+            }
+        }
+    })
+}
+
+fn conf_change_rejection_to_proto(
+    reason: ConfChangeRejection,
+) -> proto::kv::ConfChangeRejectionReason {
+    match reason {
+        ConfChangeRejection::InFlight => proto::kv::ConfChangeRejectionReason::InFlight,
+        ConfChangeRejection::NoOp => proto::kv::ConfChangeRejectionReason::NoOp,
+        ConfChangeRejection::NotInConfig => proto::kv::ConfChangeRejectionReason::NotInConfig,
+        ConfChangeRejection::AlreadyVoter => proto::kv::ConfChangeRejectionReason::AlreadyVoter,
+    }
+}
+
+fn conf_change_rejection_from_proto(reason: i32) -> Result<ConfChangeRejection, KvServiceError> {
+    let proto_reason = proto::kv::ConfChangeRejectionReason::try_from(reason)
+        .map_err(|_| KvServiceError::MissingPayload)?;
+    Ok(match proto_reason {
+        proto::kv::ConfChangeRejectionReason::InFlight => ConfChangeRejection::InFlight,
+        proto::kv::ConfChangeRejectionReason::NoOp => ConfChangeRejection::NoOp,
+        proto::kv::ConfChangeRejectionReason::NotInConfig => ConfChangeRejection::NotInConfig,
+        proto::kv::ConfChangeRejectionReason::AlreadyVoter => ConfChangeRejection::AlreadyVoter,
+    })
 }
 
 /// Convert a wire-level `KvCommandRequest` into the domain-level command.
@@ -336,6 +521,35 @@ impl GrpcKvClient {
 
         read_index_outcome_from_proto_response(proto_response)
     }
+
+    pub async fn send_propose_conf_change(
+        &mut self,
+        proposal: ClientConfChangeProposal,
+    ) -> Result<ClientConfChangeOutcome, KvServiceError> {
+        let proto_request = proto_request_from_conf_change_proposal(proposal);
+        let proto_response = self
+            .inner
+            .propose_conf_change(proto_request)
+            .await?
+            .into_inner();
+        client_outcome_from_proto_conf_change_response(proto_response)
+    }
+
+    pub async fn get_configuration(
+        &mut self,
+    ) -> Result<ClusterConfigurationSnapshot, KvServiceError> {
+        let proto_response = self
+            .inner
+            .get_configuration(proto::kv::GetConfigurationRequest {})
+            .await?
+            .into_inner();
+        Ok(ClusterConfigurationSnapshot {
+            voters: proto_response.voters,
+            voters_outgoing: proto_response.voters_outgoing,
+            learners: proto_response.learners,
+            addresses: proto_response.addresses.into_iter().collect(),
+        })
+    }
 }
 
 /// Decode a wire-level `KvCommandResponse` into the domain outcome.
@@ -434,6 +648,24 @@ mod tests {
             self.read_index_requests.lock().await.push(request);
 
             Ok(self.read_index_outcome.clone())
+        }
+
+        async fn handle_propose_conf_change(
+            &self,
+            _proposal: ClientConfChangeProposal,
+        ) -> Result<ClientConfChangeOutcome, KvServiceError> {
+            Ok(ClientConfChangeOutcome::NotLeader { leader_id: None })
+        }
+
+        async fn handle_get_configuration(
+            &self,
+        ) -> Result<ClusterConfigurationSnapshot, KvServiceError> {
+            Ok(ClusterConfigurationSnapshot {
+                voters: Vec::new(),
+                voters_outgoing: Vec::new(),
+                learners: Vec::new(),
+                addresses: std::collections::BTreeMap::new(),
+            })
         }
     }
 

@@ -126,6 +126,9 @@ impl RaftKvCluster {
             Some(ProposalResult::NotLeader { leader_id }) => {
                 panic!("proposal rejected with leader hint {leader_id:?}");
             }
+            Some(ProposalResult::ConfChangeRejected { reason }) => {
+                panic!("kv command proposal received conf-change rejection: {reason:?}");
+            }
             None => {
                 panic!("proposal did not commit");
             }
@@ -185,10 +188,17 @@ impl RaftKvCluster {
             .get(&node_id)
             .expect("node should have a KV state machine")
             .snapshot();
+        let configuration = self
+            .raft
+            .node(node_id)
+            .expect("node should exist")
+            .configuration_at(snapshot_index);
         let snapshot = Snapshot::new(
             SnapshotMetadata {
                 last_included_index: snapshot_index,
                 last_included_term: snapshot_term,
+                configuration,
+                addresses: std::collections::BTreeMap::new(),
             },
             snapshot_data,
         );

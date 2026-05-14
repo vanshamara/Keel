@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use raft_core::{
-    Action, CompactError, Config, EntryKind, LogEntry, Message, Node, NodeId, ProposalResult,
-    ReadIndexResult, Role, Snapshot, Term,
+    Action, CompactError, ConfChangeSpec, Config, Configuration, EntryKind, LogEntry, Message,
+    Node, NodeId, ProposalResult, ReadIndexResult, Role, Snapshot, Term,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -53,9 +53,54 @@ impl Cluster {
     }
 
     pub fn new_seeded(voters: Vec<NodeId>, seed: u64) -> Self {
+        Self::new_with_configuration_seeded(Configuration::single(voters), seed)
+    }
+
+    /// Build a cluster from an explicit `Configuration`. Every node in the
+    /// configuration (voters from both sets plus learners) gets a `Node`
+    /// instance with the same starting configuration. Useful for testing
+    /// joint consensus and learner replication directly.
+    pub fn new_with_configuration(configuration: Configuration) -> Self {
+        Self::new_with_configuration_seeded(configuration, 0x5eed)
+    }
+
+    pub fn new_with_configuration_seeded(configuration: Configuration, seed: u64) -> Self {
+        let physical_node_ids: Vec<NodeId> = configuration.all_nodes().into_iter().collect();
+        Self::new_with_physical_nodes_and_configuration_seeded(
+            physical_node_ids,
+            configuration,
+            seed,
+        )
+    }
+
+    /// Build a cluster whose physical node set may extend past the active
+    /// configuration. Nodes not in any voter or learner set behave as
+    /// dormant followers: they cannot vote, cannot become leader, and will
+    /// only start replicating once a `ConfChange` admits them. This is the
+    /// shape needed for tests that exercise add-node / promote / remove
+    /// flows on a single simulator instance.
+    pub fn new_with_physical_nodes_and_configuration(
+        physical_node_ids: Vec<NodeId>,
+        bootstrap_configuration: Configuration,
+    ) -> Self {
+        Self::new_with_physical_nodes_and_configuration_seeded(
+            physical_node_ids,
+            bootstrap_configuration,
+            0x5eed,
+        )
+    }
+
+    pub fn new_with_physical_nodes_and_configuration_seeded(
+        physical_node_ids: Vec<NodeId>,
+        bootstrap_configuration: Configuration,
+        seed: u64,
+    ) -> Self {
         let mut nodes = BTreeMap::new();
-        for id in &voters {
-            nodes.insert(*id, Node::new(Config::new(*id, voters.clone())));
+        for id in &physical_node_ids {
+            nodes.insert(
+                *id,
+                Node::new(Config::new(*id), bootstrap_configuration.clone()),
+            );
         }
 
         let mut cluster = Self {
@@ -131,7 +176,7 @@ impl Cluster {
             .iter()
             .filter_map(|entry| match &entry.kind {
                 EntryKind::Command(data) => Some(data.clone()),
-                EntryKind::Noop => None,
+                EntryKind::Noop | EntryKind::ConfChange(_) => None,
             })
             .collect()
     }
@@ -389,6 +434,50 @@ impl Cluster {
         let actions = node.step(Message::Propose {
             id: proposal_id,
             data,
+        });
+        self.record_observed_terms();
+        self.dispatch_actions(node_id, actions);
+        self.assert_step_invariants();
+        Some(())
+    }
+
+    /// Submit a membership-change proposal to the current stable leader and
+    /// drive delivery until the joint and final entries either commit or
+    /// the simulator quiesces.
+    pub fn propose_conf_change(
+        &mut self,
+        spec: ConfChangeSpec,
+        proposal_id: u64,
+    ) -> Option<ProposalResult> {
+        let leader = self.stable_leader()?;
+        self.propose_conf_change_to(leader, spec, proposal_id)
+    }
+
+    /// Submit a membership-change proposal to a specific node (typically the
+    /// leader). Useful for tests that want to assert NotLeader/InFlight
+    /// rejections from a non-leader or queue multiple proposals before
+    /// delivery.
+    pub fn propose_conf_change_to(
+        &mut self,
+        node_id: NodeId,
+        spec: ConfChangeSpec,
+        proposal_id: u64,
+    ) -> Option<ProposalResult> {
+        self.submit_conf_change_to(node_id, spec, proposal_id)?;
+        self.deliver_all();
+        self.proposal_result(proposal_id)
+    }
+
+    pub fn submit_conf_change_to(
+        &mut self,
+        node_id: NodeId,
+        spec: ConfChangeSpec,
+        proposal_id: u64,
+    ) -> Option<()> {
+        let node = self.nodes.get_mut(&node_id)?;
+        let actions = node.step(Message::ProposeConfChange {
+            id: proposal_id,
+            spec,
         });
         self.record_observed_terms();
         self.dispatch_actions(node_id, actions);

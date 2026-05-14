@@ -5,6 +5,8 @@ package keel.kv.v1;
 service Kv {
   rpc Command(KvCommandRequest) returns (KvCommandResponse);
   rpc ReadIndexGet(ReadIndexGetRequest) returns (ReadIndexGetResponse);
+  rpc ProposeConfChange(ProposeConfChangeRequest) returns (ProposeConfChangeResponse);
+  rpc GetConfiguration(GetConfigurationRequest) returns (GetConfigurationResponse);
 }
 
 message KvCommandRequest {
@@ -73,4 +75,57 @@ message KvStaleSequence {
   uint64 client_id = 1;
   uint64 sequence = 2;
   uint64 last_sequence = 3;
+}
+
+message ProposeConfChangeRequest {
+  oneof spec {
+    AddLearnerSpec add_learner = 1;
+    PromoteSpec promote = 2;
+    RemoveSpec remove = 3;
+  }
+}
+
+message AddLearnerSpec {
+  uint64 id = 1;
+  string address = 2;
+}
+
+message PromoteSpec {
+  uint64 id = 1;
+}
+
+message RemoveSpec {
+  uint64 id = 1;
+}
+
+message ProposeConfChangeResponse {
+  oneof result {
+    ConfChangeCommitted committed = 1;
+    KvNotLeader not_leader = 2;
+    ConfChangeRejected rejected = 3;
+  }
+}
+
+message ConfChangeCommitted {
+  uint64 log_index = 1;
+}
+
+message ConfChangeRejected {
+  ConfChangeRejectionReason reason = 1;
+}
+
+enum ConfChangeRejectionReason {
+  IN_FLIGHT = 0;
+  NO_OP = 1;
+  NOT_IN_CONFIG = 2;
+  ALREADY_VOTER = 3;
+}
+
+message GetConfigurationRequest {}
+
+message GetConfigurationResponse {
+  repeated uint64 voters = 1;
+  repeated uint64 voters_outgoing = 2;
+  repeated uint64 learners = 3;
+  map<uint64, string> addresses = 4;
 }

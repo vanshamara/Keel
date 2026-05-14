@@ -72,13 +72,34 @@ message LogEntry {
   oneof kind {
     Empty noop = 10;
     bytes command = 11;
+    ConfChange conf_change = 12;
   }
+}
+
+message ConfChange {
+  repeated uint64 voters = 1;
+  repeated uint64 voters_outgoing = 2;
+  repeated uint64 learners = 3;
+  // node id -> transport URI for newly admitted members. Empty for the
+  // auto-proposed C_new follow-up.
+  map<uint64, string> address_updates = 4;
 }
 
 message Snapshot {
   uint64 last_included_index = 1;
   uint64 last_included_term = 2;
   bytes data = 3;
+  // Cluster membership in effect at last_included_index. The receiver
+  // adopts this as its baseline configuration when installing the
+  // snapshot, so a node catching up via InstallSnapshot remembers the
+  // joint or single configuration even if the source ConfChange entry
+  // was compacted away.
+  ConfChange configuration = 4;
+  // node id -> transport URI. The driver seeds its peer-address table
+  // from this map when a follower catches up via InstallSnapshot, so
+  // learners admitted at runtime do not lose their addresses when the
+  // admitting ConfChange entry is compacted away.
+  map<uint64, string> addresses = 5;
 }
 
 message Empty {}

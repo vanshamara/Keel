@@ -1,4 +1,4 @@
-use raft_core::{Action, Config, EntryKind, Message, Node, ProposalResult};
+use raft_core::{Action, Config, Configuration, EntryKind, Message, Node, ProposalResult};
 use raft_kv::{decode_command, encode_command, KvCommand, KvOp, KvResult, KvStateMachine};
 use raft_storage::raft::RaftStorage;
 use std::path::{Path, PathBuf};
@@ -7,8 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn main() {
     let path = demo_path();
     let config = single_node_config();
+    let configuration = single_node_configuration();
 
-    let mut runtime = DemoRuntime::start(path.clone(), config.clone());
+    let mut runtime = DemoRuntime::start(path.clone(), config.clone(), configuration.clone());
     runtime.elect();
 
     println!("node started and elected as single-node leader");
@@ -20,7 +21,7 @@ fn main() {
     println!("simulating process death");
     drop(runtime);
 
-    let mut runtime = DemoRuntime::restart(path.clone(), config);
+    let mut runtime = DemoRuntime::restart(path.clone(), config, configuration);
     let recovered_counter = runtime
         .counter_value("counter")
         .expect("counter should exist");
@@ -58,20 +59,25 @@ struct DemoRuntime {
 }
 
 impl DemoRuntime {
-    fn start(path: PathBuf, config: Config) -> Self {
+    fn start(path: PathBuf, config: Config, configuration: Configuration) -> Self {
         Self {
             storage: RaftStorage::open(&path).expect("storage should open"),
-            node: Node::new(config),
+            node: Node::new(config, configuration),
             state_machine: KvStateMachine::new(),
             next_proposal_id: 1,
         }
     }
 
-    fn restart(path: PathBuf, config: Config) -> Self {
+    fn restart(path: PathBuf, config: Config, configuration: Configuration) -> Self {
         let storage = RaftStorage::open(&path).expect("storage should reopen");
         let recovered = storage.recovered().clone();
-        let node = Node::restore(config, recovered.hard_state.clone(), recovered.log.clone())
-            .expect("node should restore");
+        let node = Node::restore(
+            config,
+            configuration,
+            recovered.hard_state.clone(),
+            recovered.log.clone(),
+        )
+        .expect("node should restore");
         let state_machine = KvStateMachine::recover_from_committed_log(
             &recovered.log,
             recovered.hard_state.commit_index,
@@ -204,12 +210,16 @@ fn bytes_to_u64(bytes: &[u8]) -> u64 {
 }
 
 fn single_node_config() -> Config {
-    let mut config = Config::new(1, vec![1]);
+    let mut config = Config::new(1);
 
     config.election_timeout_ticks = 1;
     config.election_timeout_jitter_ticks = 1;
 
     config
+}
+
+fn single_node_configuration() -> Configuration {
+    Configuration::single([1])
 }
 
 fn demo_path() -> PathBuf {

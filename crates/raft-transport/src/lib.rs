@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
-use raft_core::{EntryKind, LogEntry, Message, NodeId, Snapshot, SnapshotMetadata};
+use raft_core::{
+    ConfChangePayload, Configuration, EntryKind, LogEntry, Message, NodeId, Snapshot,
+    SnapshotMetadata,
+};
 use std::fmt;
 use std::sync::Arc;
 use tonic::transport::Channel;
@@ -13,10 +16,13 @@ mod kv_service;
 pub use chaos::{ChainedPolicy, ChaosDecision, ChaosPolicy, FixedDelay, NoChaos, PartitionPolicy};
 pub use cluster_config::{load_peers_toml, parse_peers_toml, ClusterConfigError};
 pub use kv_service::{
-    client_command_from_proto, client_outcome_from_proto_response,
-    proto_request_from_client_command, read_index_outcome_from_proto_response, ClientKvCommand,
-    ClientKvCommandOutcome, ClientKvOp, ClientReadIndexGet, ClientReadIndexOutcome, GrpcKvClient,
-    GrpcKvService, KvCommandHandler, KvServiceError,
+    client_command_from_proto, client_outcome_from_proto_conf_change_response,
+    client_outcome_from_proto_response, conf_change_proposal_from_proto,
+    proto_request_from_client_command, proto_request_from_conf_change_proposal,
+    read_index_outcome_from_proto_response, ClientConfChangeOutcome, ClientConfChangeProposal,
+    ClientKvCommand, ClientKvCommandOutcome, ClientKvOp, ClientReadIndexGet,
+    ClientReadIndexOutcome, ClusterConfigurationSnapshot, GrpcKvClient, GrpcKvService,
+    KvCommandHandler, KvServiceError,
 };
 
 pub mod proto {
@@ -222,6 +228,11 @@ impl TryFrom<PeerEnvelope> for proto::raft::RaftMessage {
             Message::Propose { .. } => {
                 return Err(PeerConversionError::UnsupportedLocalMessage { message: "Propose" });
             }
+            Message::ProposeConfChange { .. } => {
+                return Err(PeerConversionError::UnsupportedLocalMessage {
+                    message: "ProposeConfChange",
+                });
+            }
             Message::ReadIndexReq { .. } => {
                 return Err(PeerConversionError::UnsupportedLocalMessage {
                     message: "ReadIndexReq",
@@ -399,6 +410,15 @@ fn proto_log_entry_from_core(entry: LogEntry) -> proto::raft::LogEntry {
     let kind = match entry.kind {
         EntryKind::Noop => proto::raft::log_entry::Kind::Noop(proto::raft::Empty {}),
         EntryKind::Command(data) => proto::raft::log_entry::Kind::Command(data),
+        EntryKind::ConfChange(payload) => {
+            let configuration = payload.configuration;
+            proto::raft::log_entry::Kind::ConfChange(proto::raft::ConfChange {
+                voters: configuration.voters().iter().copied().collect(),
+                voters_outgoing: configuration.voters_outgoing().iter().copied().collect(),
+                learners: configuration.learners().iter().copied().collect(),
+                address_updates: payload.address_updates.into_iter().collect(),
+            })
+        }
     };
 
     proto::raft::LogEntry {
@@ -414,6 +434,15 @@ fn core_log_entry_from_proto(
     let kind = match entry.kind {
         Some(proto::raft::log_entry::Kind::Noop(_)) => EntryKind::Noop,
         Some(proto::raft::log_entry::Kind::Command(data)) => EntryKind::Command(data),
+        Some(proto::raft::log_entry::Kind::ConfChange(conf)) => {
+            let configuration =
+                Configuration::joint(conf.voters, conf.voters_outgoing, conf.learners);
+            let address_updates = conf.address_updates.into_iter().collect();
+            EntryKind::ConfChange(ConfChangePayload {
+                configuration,
+                address_updates,
+            })
+        }
         None => return Err(PeerConversionError::MissingEntryKind { index: entry.index }),
     };
 
@@ -425,18 +454,33 @@ fn core_log_entry_from_proto(
 }
 
 fn proto_snapshot_from_core(snapshot: Snapshot) -> proto::raft::Snapshot {
+    let configuration = &snapshot.metadata.configuration;
     proto::raft::Snapshot {
         last_included_index: snapshot.metadata.last_included_index,
         last_included_term: snapshot.metadata.last_included_term,
         data: snapshot.data,
+        configuration: Some(proto::raft::ConfChange {
+            voters: configuration.voters().iter().copied().collect(),
+            voters_outgoing: configuration.voters_outgoing().iter().copied().collect(),
+            learners: configuration.learners().iter().copied().collect(),
+            address_updates: std::collections::HashMap::new(),
+        }),
+        addresses: snapshot.metadata.addresses.into_iter().collect(),
     }
 }
 
 fn core_snapshot_from_proto(snapshot: proto::raft::Snapshot) -> Snapshot {
+    let configuration = match snapshot.configuration {
+        Some(conf) => Configuration::joint(conf.voters, conf.voters_outgoing, conf.learners),
+        None => Configuration::default(),
+    };
+    let addresses = snapshot.addresses.into_iter().collect();
     Snapshot::new(
         SnapshotMetadata {
             last_included_index: snapshot.last_included_index,
             last_included_term: snapshot.last_included_term,
+            configuration,
+            addresses,
         },
         snapshot.data,
     )
@@ -612,6 +656,8 @@ mod tests {
                         SnapshotMetadata {
                             last_included_index: 12,
                             last_included_term: 4,
+                            configuration: Configuration::single([1, 2, 3]),
+                            addresses: std::collections::BTreeMap::new(),
                         },
                         b"snapshot".to_vec(),
                     ),

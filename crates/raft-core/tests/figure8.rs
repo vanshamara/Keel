@@ -1,13 +1,13 @@
-use raft_core::{Config, EntryKind, LogEntry, Message, Node, Role};
+use raft_core::{Config, Configuration, EntryKind, LogEntry, Message, Node, Role};
 
 #[test]
 fn previous_term_entry_is_not_committed_by_replica_count_only() {
-    let mut config = Config::new(1, vec![1, 2, 3]);
+    let mut config = Config::new(1);
     config.enable_pre_vote = false;
     config.election_timeout_ticks = 1;
     config.election_timeout_jitter_ticks = 1;
 
-    let mut node = Node::new(config);
+    let mut node = Node::new(config, Configuration::single([1, 2, 3]));
 
     node.step(Message::AppendEntries {
         from: 2,

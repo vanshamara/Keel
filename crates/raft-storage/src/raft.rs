@@ -1,6 +1,9 @@
 use crate::snapshot::{SnapshotStore, SnapshotStoreError};
 use crate::wal::{Wal, WalError};
-use raft_core::{Action, EntryKind, HardState, LogEntry, LogIndex, Snapshot};
+use raft_core::{
+    Action, ConfChangePayload, Configuration, EntryKind, HardState, LogEntry, LogIndex, NodeId,
+    Snapshot,
+};
 use std::fmt;
 use std::path::Path;
 
@@ -10,6 +13,7 @@ const TAG_APPEND_LOG: u8 = 2;
 const TAG_TRUNCATE_LOG: u8 = 3;
 const TAG_ENTRY_NOOP: u8 = 1;
 const TAG_ENTRY_COMMAND: u8 = 2;
+const TAG_ENTRY_CONF_CHANGE: u8 = 3;
 const TAG_OPTION_NONE: u8 = 0;
 const TAG_OPTION_SOME: u8 = 1;
 
@@ -105,6 +109,7 @@ pub enum RaftStorageCodecError {
     UnknownOption(u8),
     LengthOverflow,
     TrailingBytes,
+    InvalidUtf8,
 }
 
 impl fmt::Display for RaftStorageCodecError {
@@ -130,6 +135,9 @@ impl fmt::Display for RaftStorageCodecError {
             }
             RaftStorageCodecError::TrailingBytes => {
                 write!(formatter, "Raft storage record has trailing bytes")
+            }
+            RaftStorageCodecError::InvalidUtf8 => {
+                write!(formatter, "Raft storage record has invalid UTF-8 string")
             }
         }
     }
@@ -465,6 +473,39 @@ fn write_log_entry(output: &mut Vec<u8>, entry: &LogEntry) {
             output.push(TAG_ENTRY_COMMAND);
             write_bytes(output, data);
         }
+        EntryKind::ConfChange(payload) => {
+            output.push(TAG_ENTRY_CONF_CHANGE);
+            write_conf_change_payload(output, payload);
+        }
+    }
+}
+
+fn write_conf_change_payload(output: &mut Vec<u8>, payload: &ConfChangePayload) {
+    write_configuration(output, &payload.configuration);
+    write_node_id_string_map(output, &payload.address_updates);
+}
+
+fn write_configuration(output: &mut Vec<u8>, configuration: &Configuration) {
+    write_node_id_set(output, configuration.voters());
+    write_node_id_set(output, configuration.voters_outgoing());
+    write_node_id_set(output, configuration.learners());
+}
+
+fn write_node_id_set(output: &mut Vec<u8>, ids: &std::collections::BTreeSet<NodeId>) {
+    write_u64(output, ids.len() as u64);
+    for id in ids {
+        write_u64(output, *id);
+    }
+}
+
+fn write_node_id_string_map(
+    output: &mut Vec<u8>,
+    map: &std::collections::BTreeMap<NodeId, String>,
+) {
+    write_u64(output, map.len() as u64);
+    for (id, address) in map {
+        write_u64(output, *id);
+        write_bytes(output, address.as_bytes());
     }
 }
 
@@ -533,10 +574,51 @@ impl<'a> RecordReader<'a> {
         let kind = match kind_tag {
             TAG_ENTRY_NOOP => EntryKind::Noop,
             TAG_ENTRY_COMMAND => EntryKind::Command(self.read_bytes()?),
+            TAG_ENTRY_CONF_CHANGE => EntryKind::ConfChange(self.read_conf_change_payload()?),
             unknown => return Err(RaftStorageCodecError::UnknownEntryKind(unknown)),
         };
 
         Ok(LogEntry { index, term, kind })
+    }
+
+    fn read_conf_change_payload(&mut self) -> Result<ConfChangePayload, RaftStorageCodecError> {
+        let configuration = self.read_configuration()?;
+        let address_updates = self.read_node_id_string_map()?;
+        Ok(ConfChangePayload {
+            configuration,
+            address_updates,
+        })
+    }
+
+    fn read_configuration(&mut self) -> Result<Configuration, RaftStorageCodecError> {
+        let voters = self.read_node_id_set()?;
+        let voters_outgoing = self.read_node_id_set()?;
+        let learners = self.read_node_id_set()?;
+        Ok(Configuration::joint(voters, voters_outgoing, learners))
+    }
+
+    fn read_node_id_string_map(
+        &mut self,
+    ) -> Result<std::collections::BTreeMap<NodeId, String>, RaftStorageCodecError> {
+        let len = self.read_u64()? as usize;
+        let mut map = std::collections::BTreeMap::new();
+        for _ in 0..len {
+            let id = self.read_u64()?;
+            let bytes = self.read_bytes()?;
+            let address =
+                String::from_utf8(bytes).map_err(|_| RaftStorageCodecError::InvalidUtf8)?;
+            map.insert(id, address);
+        }
+        Ok(map)
+    }
+
+    fn read_node_id_set(&mut self) -> Result<Vec<NodeId>, RaftStorageCodecError> {
+        let len = self.read_u64()? as usize;
+        let mut ids = Vec::with_capacity(len);
+        for _ in 0..len {
+            ids.push(self.read_u64()?);
+        }
+        Ok(ids)
     }
 
     fn read_optional_u64(&mut self) -> Result<Option<u64>, RaftStorageCodecError> {
@@ -596,7 +678,7 @@ impl<'a> RecordReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use raft_core::{Config, Message, Node, ProposalResult, SnapshotMetadata};
+    use raft_core::{Config, Configuration, Message, Node, ProposalResult, SnapshotMetadata};
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -830,6 +912,8 @@ mod tests {
                 SnapshotMetadata {
                     last_included_index: 2,
                     last_included_term: 1,
+                    configuration: Configuration::single([1]),
+                    addresses: std::collections::BTreeMap::new(),
                 },
                 b"kv snapshot".to_vec(),
             ))
@@ -850,6 +934,8 @@ mod tests {
             SnapshotMetadata {
                 last_included_index: 2,
                 last_included_term: 1,
+                configuration: Configuration::single([1]),
+                addresses: std::collections::BTreeMap::new(),
             }
         );
         assert_eq!(recovered_snapshot.data, b"kv snapshot".to_vec());
@@ -902,11 +988,12 @@ mod tests {
     fn storage_applies_node_actions_and_restores_node_state() {
         let path = test_path("node_actions_restore");
         let mut storage = RaftStorage::open(&path).expect("storage should open");
-        let mut config = Config::new(1, vec![1]);
+        let mut config = Config::new(1);
         config.election_timeout_ticks = 1;
         config.election_timeout_jitter_ticks = 1;
+        let configuration = Configuration::single([1]);
 
-        let mut node = Node::new(config.clone());
+        let mut node = Node::new(config.clone(), configuration.clone());
         let election_actions = node.tick();
         storage
             .apply_actions(&election_actions)
@@ -940,6 +1027,7 @@ mod tests {
 
         let restored_node = Node::restore(
             config,
+            configuration,
             reopened_storage.recovered().hard_state.clone(),
             reopened_storage.recovered().log.clone(),
         )

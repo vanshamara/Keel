@@ -3,14 +3,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use raft_core::{
-    Action, Config, EntryKind, LogIndex, Message, Node, NodeId, ProposalId, ProposalResult, ReadId,
-    ReadIndexResult, RestoreError, Snapshot,
+    Action, ConfChangeSpec, Config, Configuration, EntryKind, LogIndex, Message, Node, NodeId,
+    ProposalId, ProposalResult, ReadId, ReadIndexResult, RestoreError, Snapshot,
 };
 use raft_storage::raft::{RaftStorage, RaftStorageError};
 use raft_transport::{
-    ChaosDecision, ChaosPolicy, ClientKvCommand, ClientKvCommandOutcome, ClientKvOp,
-    ClientReadIndexGet, ClientReadIndexOutcome, GrpcPeerClient, KvCommandHandler, KvServiceError,
-    PeerEnvelope, PeerMessageHandler, PeerTransportError,
+    ChaosDecision, ChaosPolicy, ClientConfChangeOutcome, ClientConfChangeProposal, ClientKvCommand,
+    ClientKvCommandOutcome, ClientKvOp, ClientReadIndexGet, ClientReadIndexOutcome,
+    ClusterConfigurationSnapshot, GrpcPeerClient, KvCommandHandler, KvServiceError, PeerEnvelope,
+    PeerMessageHandler, PeerTransportError,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -38,6 +39,11 @@ const DEFAULT_DRIVER_BATCH_SIZE: usize = 64;
 #[derive(Clone, Debug)]
 pub struct RaftKvServerConfig {
     pub node_config: Config,
+    pub configuration: Configuration,
+    /// Bootstrap node id → transport URI map. The driver seeds its peer
+    /// address table from this map at startup; subsequent address updates
+    /// arrive through committed `ConfChange` entries.
+    pub peer_addresses: BTreeMap<NodeId, String>,
     pub tick_interval: Duration,
     pub inbox_capacity: usize,
     pub outbox_capacity: usize,
@@ -46,15 +52,25 @@ pub struct RaftKvServerConfig {
 }
 
 impl RaftKvServerConfig {
-    pub fn new(node_config: Config) -> Self {
+    pub fn new(node_config: Config, configuration: Configuration) -> Self {
         Self {
             node_config,
+            configuration,
+            peer_addresses: BTreeMap::new(),
             tick_interval: DEFAULT_TICK_INTERVAL,
             inbox_capacity: DEFAULT_INBOX_CAPACITY,
             outbox_capacity: DEFAULT_OUTBOX_CAPACITY,
             route_get_through_read_index: true,
             driver_batch_size: DEFAULT_DRIVER_BATCH_SIZE,
         }
+    }
+
+    /// Seed the driver's address table from a node id → URI map. Used at
+    /// startup when the operator's `peers.toml` bootstrap names every peer
+    /// that should be reachable before the first `ConfChange` commits.
+    pub fn with_peer_addresses(mut self, peer_addresses: BTreeMap<NodeId, String>) -> Self {
+        self.peer_addresses = peer_addresses;
+        self
     }
 
     pub fn with_tick_interval(mut self, tick_interval: Duration) -> Self {
@@ -140,19 +156,29 @@ pub struct RaftKvServer {
 /// from `receiver` and forwards to the remote peer.
 pub struct PeerOutbox {
     pub peer_id: NodeId,
+    /// Resolved transport URI for `peer_id`. Empty when the address was not
+    /// known at bootstrap; in that case the caller is expected to look it up
+    /// from a side channel before connecting.
+    pub address: String,
     pub receiver: mpsc::Receiver<PeerEnvelope>,
 }
 
 /// Result of `RaftKvServer::spawn`.
 ///
 /// The caller receives a handle for sending requests in, a join handle for the
-/// driver task, and one outbox per peer that must be wired to a peer transport
-/// client. The outboxes are returned sorted by peer id for deterministic test
-/// setup.
+/// driver task, one outbox per peer that was known at bootstrap, and a
+/// receiver that streams in outboxes for peers admitted by future
+/// `ConfChange` entries. The bootstrap outboxes are returned sorted by peer
+/// id for deterministic test setup.
 pub struct SpawnedServer {
     pub server: RaftKvServer,
     pub driver_handle: JoinHandle<()>,
     pub peer_outboxes: Vec<PeerOutbox>,
+    /// Stream of additional `PeerOutbox`es created at runtime when a
+    /// committed `ConfChange` admits a new peer. The caller is expected to
+    /// drain this receiver and spawn one outbox link per item so the new
+    /// peer can be reached. Drops to `None` once the driver task exits.
+    pub new_peer_outboxes: mpsc::Receiver<PeerOutbox>,
 }
 
 enum DriverRequest {
@@ -167,6 +193,13 @@ enum DriverRequest {
     ReadIndexGet {
         request: ClientReadIndexGet,
         reply: oneshot::Sender<ClientReadIndexOutcome>,
+    },
+    ProposeConfChange {
+        spec: ConfChangeSpec,
+        reply: oneshot::Sender<ClientConfChangeOutcome>,
+    },
+    GetConfiguration {
+        reply: oneshot::Sender<ClusterConfigurationSnapshot>,
     },
 }
 
@@ -189,7 +222,17 @@ struct Driver {
     state_machine: KvStateMachine,
     storage: RaftStorage,
     peer_senders: BTreeMap<NodeId, mpsc::Sender<PeerEnvelope>>,
+    /// Latest known transport address per node id. Seeded from bootstrap
+    /// `peers.toml` and updated as `ConfChange` entries commit.
+    peer_addresses: BTreeMap<NodeId, String>,
+    /// Stream that hands newly-created `PeerOutbox`es to the binary so it
+    /// can spawn an outbox link task for each new peer admitted at runtime.
+    new_peer_outbox_sender: mpsc::Sender<PeerOutbox>,
+    outbox_capacity: usize,
     pending_proposals: BTreeMap<ProposalId, PendingProposal>,
+    /// Reply senders for in-flight membership-change proposals. Kept
+    /// separate from `pending_proposals` because the outcome type differs.
+    pending_conf_changes: BTreeMap<ProposalId, oneshot::Sender<ClientConfChangeOutcome>>,
     pending_reads: BTreeMap<ReadId, PendingRead>,
     next_proposal_id: ProposalId,
     next_read_id: ReadId,
@@ -214,6 +257,7 @@ impl RaftKvServer {
         let recovered = storage.recovered().clone();
         let node = Node::restore_with_snapshot(
             config.node_config.clone(),
+            config.configuration.clone(),
             recovered.hard_state.clone(),
             recovered.snapshot.clone(),
             recovered.log.clone(),
@@ -227,21 +271,52 @@ impl RaftKvServer {
         let mut peer_senders: BTreeMap<NodeId, mpsc::Sender<PeerEnvelope>> = BTreeMap::new();
         let mut peer_outboxes: Vec<PeerOutbox> = Vec::new();
 
-        for peer_id in config.node_config.peers() {
+        for peer_id in config
+            .configuration
+            .replication_peers(config.node_config.id)
+        {
             let (sender, receiver) = mpsc::channel(config.outbox_capacity);
             peer_senders.insert(peer_id, sender);
-            peer_outboxes.push(PeerOutbox { peer_id, receiver });
+            let address = config
+                .peer_addresses
+                .get(&peer_id)
+                .cloned()
+                .unwrap_or_default();
+            peer_outboxes.push(PeerOutbox {
+                peer_id,
+                address,
+                receiver,
+            });
         }
 
         let (request_sender, request_receiver) = mpsc::channel(config.inbox_capacity);
+        let (new_peer_outbox_sender, new_peer_outboxes_rx) = mpsc::channel(16);
         let node_id = config.node_config.id;
+
+        // Seed the driver's address book from the bootstrap `peer_addresses`
+        // and overlay any addresses persisted in a recovered snapshot. The
+        // bootstrap entries win for ids in both maps, matching the
+        // semantics of `peers.toml` being the operator's authoritative
+        // source for the initial cluster's addresses.
+        let mut driver_peer_addresses = config.peer_addresses.clone();
+        if let Some(recovered_snapshot) = recovered.snapshot.as_ref() {
+            for (peer_id, address) in &recovered_snapshot.metadata.addresses {
+                driver_peer_addresses
+                    .entry(*peer_id)
+                    .or_insert_with(|| address.clone());
+            }
+        }
 
         let driver = Driver {
             node,
             state_machine,
             storage,
             peer_senders,
+            peer_addresses: driver_peer_addresses,
+            new_peer_outbox_sender,
+            outbox_capacity: config.outbox_capacity,
             pending_proposals: BTreeMap::new(),
+            pending_conf_changes: BTreeMap::new(),
             pending_reads: BTreeMap::new(),
             next_proposal_id: 1,
             next_read_id: 1,
@@ -262,6 +337,7 @@ impl RaftKvServer {
             },
             driver_handle,
             peer_outboxes,
+            new_peer_outboxes: new_peer_outboxes_rx,
         })
     }
 
@@ -350,6 +426,25 @@ impl Driver {
 
                 actions.extend(self.node.step(Message::ReadIndexReq { id: read_id }));
             }
+            DriverRequest::ProposeConfChange { spec, reply } => {
+                let proposal_id = self.next_proposal_id;
+                self.next_proposal_id += 1;
+                self.pending_conf_changes.insert(proposal_id, reply);
+                actions.extend(self.node.step(Message::ProposeConfChange {
+                    id: proposal_id,
+                    spec,
+                }));
+            }
+            DriverRequest::GetConfiguration { reply } => {
+                let configuration = self.node.configuration();
+                let snapshot = ClusterConfigurationSnapshot {
+                    voters: configuration.voters().iter().copied().collect(),
+                    voters_outgoing: configuration.voters_outgoing().iter().copied().collect(),
+                    learners: configuration.learners().iter().copied().collect(),
+                    addresses: self.peer_addresses.clone(),
+                };
+                let _ = reply.send(snapshot);
+            }
         }
     }
 
@@ -413,22 +508,24 @@ impl Driver {
                         message: msg.clone(),
                     });
                 }
-                Action::ApplyEntry { entry } => {
-                    if let EntryKind::Command(data) = &entry.kind {
-                        match decode_command(data) {
-                            Ok(decoded_command) => {
-                                let apply_result = self.state_machine.apply(decoded_command);
-                                applied_results_this_batch.insert(entry.index, apply_result);
-                            }
-                            Err(_) => {
-                                eprintln!(
-                                    "raft-kv server: failed to decode committed entry at index {}",
-                                    entry.index
-                                );
-                            }
+                Action::ApplyEntry { entry } => match &entry.kind {
+                    EntryKind::Command(data) => match decode_command(data) {
+                        Ok(decoded_command) => {
+                            let apply_result = self.state_machine.apply(decoded_command);
+                            applied_results_this_batch.insert(entry.index, apply_result);
                         }
+                        Err(_) => {
+                            eprintln!(
+                                "raft-kv server: failed to decode committed entry at index {}",
+                                entry.index
+                            );
+                        }
+                    },
+                    EntryKind::ConfChange(payload) => {
+                        self.apply_conf_change(payload);
                     }
-                }
+                    EntryKind::Noop => {}
+                },
                 Action::InstallSnapshot { snapshot } => {
                     snapshot_to_restore = Some(snapshot.clone());
                 }
@@ -456,6 +553,18 @@ impl Driver {
                     );
                 }
             }
+            // Merge the snapshot's address book into the driver's view so
+            // peers admitted at runtime (whose `ConfChange` entries the
+            // sender already compacted away) remain reachable from this
+            // node. Snapshot addresses do not override bootstrap entries
+            // for nodes that are still part of the configuration —
+            // operator-supplied `peers.toml` values stay authoritative for
+            // initial members.
+            for (peer_id, address) in &snapshot.metadata.addresses {
+                self.peer_addresses
+                    .entry(*peer_id)
+                    .or_insert_with(|| address.clone());
+            }
         }
 
         if let Err(error) = self.storage.apply_actions(actions.iter()) {
@@ -474,6 +583,23 @@ impl Driver {
         }
 
         for (proposal_id, proposal_result) in proposal_notifications {
+            // Membership-change proposals live in their own pending map and
+            // produce their own outcome shape.
+            if let Some(reply) = self.pending_conf_changes.remove(&proposal_id) {
+                let conf_outcome = match proposal_result {
+                    ProposalResult::Committed { index } => {
+                        ClientConfChangeOutcome::Committed { log_index: index }
+                    }
+                    ProposalResult::NotLeader { leader_id } => {
+                        ClientConfChangeOutcome::NotLeader { leader_id }
+                    }
+                    ProposalResult::ConfChangeRejected { reason } => {
+                        ClientConfChangeOutcome::Rejected { reason }
+                    }
+                };
+                let _ = reply.send(conf_outcome);
+                continue;
+            }
             let Some(pending) = self.pending_proposals.remove(&proposal_id) else {
                 continue;
             };
@@ -483,6 +609,11 @@ impl Driver {
                 }
                 ProposalResult::NotLeader { leader_id } => {
                     ClientKvCommandOutcome::NotLeader { leader_id }
+                }
+                ProposalResult::ConfChangeRejected { .. } => {
+                    // KV command path never proposes a ConfChange; this id
+                    // is only valid in `pending_conf_changes` above.
+                    unreachable!("kv proposal cannot receive a configuration-change rejection")
                 }
             };
             let _ = pending.sender.send(outcome);
@@ -525,6 +656,58 @@ impl Driver {
                     };
                     let _ = command_sender.send(outcome);
                 }
+            }
+        }
+    }
+
+    /// Apply a committed `ConfChange` payload to the driver-level state: the
+    /// peer address table is merged with the entry's updates, new peers
+    /// (those now reachable from the active configuration but missing from
+    /// `peer_senders`) get a fresh outbox handed off to the binary for
+    /// connection, and removed peers have their senders dropped so the
+    /// outbox-link task exits on its own.
+    fn apply_conf_change(&mut self, payload: &raft_core::ConfChangePayload) {
+        for (id, address) in &payload.address_updates {
+            self.peer_addresses.insert(*id, address.clone());
+        }
+
+        let desired_peers: BTreeMap<NodeId, ()> = payload
+            .configuration
+            .replication_peers(self.node.id())
+            .into_iter()
+            .map(|id| (id, ()))
+            .collect();
+
+        // Remove peers no longer in the configuration. Dropping the sender
+        // closes the outbox-link's channel and the task exits gracefully.
+        self.peer_senders
+            .retain(|peer_id, _| desired_peers.contains_key(peer_id));
+
+        // Spawn outboxes for peers that just joined.
+        for peer_id in desired_peers.keys() {
+            if self.peer_senders.contains_key(peer_id) {
+                continue;
+            }
+            let Some(address) = self.peer_addresses.get(peer_id).cloned() else {
+                eprintln!(
+                    "raft-kv server: cannot open outbox for new peer {peer_id} \
+                     (no address registered); ConfChange entry was missing an address_update"
+                );
+                continue;
+            };
+            let (sender, receiver) = mpsc::channel(self.outbox_capacity);
+            self.peer_senders.insert(*peer_id, sender);
+            let outbox = PeerOutbox {
+                peer_id: *peer_id,
+                address,
+                receiver,
+            };
+            if self.new_peer_outbox_sender.try_send(outbox).is_err() {
+                eprintln!(
+                    "raft-kv server: failed to hand off new peer outbox for {peer_id}; \
+                     dropping peer until next ConfChange"
+                );
+                self.peer_senders.remove(peer_id);
             }
         }
     }
@@ -578,6 +761,38 @@ impl KvCommandHandler for RaftKvServer {
         self.request_sender
             .send(DriverRequest::ReadIndexGet {
                 request,
+                reply: reply_sender,
+            })
+            .await
+            .map_err(|_| KvServiceError::Status(Status::unavailable("raft-kv driver shut down")))?;
+        reply_receiver.await.map_err(|_| {
+            KvServiceError::Status(Status::unavailable("raft-kv driver dropped reply"))
+        })
+    }
+
+    async fn handle_propose_conf_change(
+        &self,
+        proposal: ClientConfChangeProposal,
+    ) -> Result<ClientConfChangeOutcome, KvServiceError> {
+        let (reply_sender, reply_receiver) = oneshot::channel();
+        self.request_sender
+            .send(DriverRequest::ProposeConfChange {
+                spec: proposal.spec,
+                reply: reply_sender,
+            })
+            .await
+            .map_err(|_| KvServiceError::Status(Status::unavailable("raft-kv driver shut down")))?;
+        reply_receiver.await.map_err(|_| {
+            KvServiceError::Status(Status::unavailable("raft-kv driver dropped reply"))
+        })
+    }
+
+    async fn handle_get_configuration(
+        &self,
+    ) -> Result<ClusterConfigurationSnapshot, KvServiceError> {
+        let (reply_sender, reply_receiver) = oneshot::channel();
+        self.request_sender
+            .send(DriverRequest::GetConfiguration {
                 reply: reply_sender,
             })
             .await

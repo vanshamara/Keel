@@ -157,6 +157,9 @@ impl DemoCluster {
             Some(ProposalResult::NotLeader { leader_id }) => {
                 panic!("proposal rejected with leader hint {leader_id:?}");
             }
+            Some(ProposalResult::ConfChangeRejected { reason }) => {
+                panic!("kv command proposal received conf-change rejection: {reason:?}");
+            }
             None => {
                 panic!("proposal did not commit");
             }

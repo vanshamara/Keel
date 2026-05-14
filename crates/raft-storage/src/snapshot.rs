@@ -1,4 +1,5 @@
-use raft_core::{Snapshot, SnapshotMetadata};
+use raft_core::{Configuration, NodeId, Snapshot, SnapshotMetadata};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File};
@@ -120,9 +121,36 @@ fn encode_snapshot(snapshot: &Snapshot) -> Vec<u8> {
     output.extend_from_slice(SNAPSHOT_MAGIC);
     write_u64(&mut output, snapshot.metadata.last_included_index);
     write_u64(&mut output, snapshot.metadata.last_included_term);
+    write_node_id_set(&mut output, snapshot.metadata.configuration.voters());
+    write_node_id_set(
+        &mut output,
+        snapshot.metadata.configuration.voters_outgoing(),
+    );
+    write_node_id_set(&mut output, snapshot.metadata.configuration.learners());
+    write_node_id_string_map(&mut output, &snapshot.metadata.addresses);
     write_u64(&mut output, snapshot.data.len() as u64);
     output.extend_from_slice(&snapshot.data);
     output
+}
+
+fn write_node_id_string_map(output: &mut Vec<u8>, map: &BTreeMap<NodeId, String>) {
+    write_u64(output, map.len() as u64);
+    for (id, address) in map {
+        write_u64(output, *id);
+        write_bytes(output, address.as_bytes());
+    }
+}
+
+fn write_bytes(output: &mut Vec<u8>, bytes: &[u8]) {
+    write_u64(output, bytes.len() as u64);
+    output.extend_from_slice(bytes);
+}
+
+fn write_node_id_set(output: &mut Vec<u8>, ids: &BTreeSet<NodeId>) {
+    write_u64(output, ids.len() as u64);
+    for id in ids {
+        write_u64(output, *id);
+    }
 }
 
 fn decode_snapshot(input: &[u8]) -> Result<Snapshot, SnapshotStoreError> {
@@ -132,6 +160,10 @@ fn decode_snapshot(input: &[u8]) -> Result<Snapshot, SnapshotStoreError> {
 
     let last_included_index = reader.read_u64()?;
     let last_included_term = reader.read_u64()?;
+    let voters = reader.read_node_id_vec()?;
+    let voters_outgoing = reader.read_node_id_vec()?;
+    let learners = reader.read_node_id_vec()?;
+    let addresses = reader.read_node_id_string_map()?;
     let data = reader.read_bytes()?;
 
     if !reader.is_finished() {
@@ -144,6 +176,8 @@ fn decode_snapshot(input: &[u8]) -> Result<Snapshot, SnapshotStoreError> {
         SnapshotMetadata {
             last_included_index,
             last_included_term,
+            configuration: Configuration::joint(voters, voters_outgoing, learners),
+            addresses,
         },
         data,
     ))
@@ -190,6 +224,29 @@ impl<'a> SnapshotReader<'a> {
         Ok(bytes.to_vec())
     }
 
+    fn read_node_id_vec(&mut self) -> Result<Vec<NodeId>, SnapshotStoreError> {
+        let length = self.read_u64()? as usize;
+        let mut ids = Vec::with_capacity(length);
+        for _ in 0..length {
+            ids.push(self.read_u64()?);
+        }
+        Ok(ids)
+    }
+
+    fn read_node_id_string_map(&mut self) -> Result<BTreeMap<NodeId, String>, SnapshotStoreError> {
+        let length = self.read_u64()? as usize;
+        let mut map = BTreeMap::new();
+        for _ in 0..length {
+            let id = self.read_u64()?;
+            let bytes = self.read_bytes()?;
+            let address = String::from_utf8(bytes).map_err(|_| {
+                SnapshotStoreError::Codec("snapshot address contains invalid UTF-8".to_string())
+            })?;
+            map.insert(id, address);
+        }
+        Ok(map)
+    }
+
     fn read_exact(&mut self, length: usize) -> Result<&'a [u8], SnapshotStoreError> {
         let end = self
             .offset
@@ -227,6 +284,8 @@ mod tests {
             SnapshotMetadata {
                 last_included_index: 2,
                 last_included_term: 1,
+                configuration: Configuration::single([1, 2, 3]),
+                addresses: BTreeMap::new(),
             },
             b"older".to_vec(),
         );
@@ -234,6 +293,8 @@ mod tests {
             SnapshotMetadata {
                 last_included_index: 5,
                 last_included_term: 2,
+                configuration: Configuration::single([1, 2, 3]),
+                addresses: BTreeMap::new(),
             },
             b"newer".to_vec(),
         );
@@ -250,6 +311,61 @@ mod tests {
 
         assert_eq!(loaded.metadata, newer_snapshot.metadata);
         assert_eq!(loaded.data, newer_snapshot.data);
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn snapshot_store_round_trips_joint_configuration_metadata() {
+        // A snapshot captured mid-membership-change must round-trip its
+        // joint configuration through the on-disk codec; otherwise a node
+        // that restarts during a transition would forget which voters
+        // matter and the next election could pick a leader off the wrong
+        // quorum.
+        let directory = temp_directory("joint");
+        let store = SnapshotStore::open(&directory).expect("snapshot store opens");
+
+        let joint_configuration = Configuration::joint([2, 3, 4], [1, 2, 3], [9_u64]);
+        let mut addresses = BTreeMap::new();
+        addresses.insert(2_u64, "http://node-2:5002".to_owned());
+        addresses.insert(4_u64, "http://node-4:5004".to_owned());
+        addresses.insert(9_u64, "http://node-9:5009".to_owned());
+        let snapshot = Snapshot::new(
+            SnapshotMetadata {
+                last_included_index: 42,
+                last_included_term: 7,
+                configuration: joint_configuration.clone(),
+                addresses: addresses.clone(),
+            },
+            b"kv-state-bytes".to_vec(),
+        );
+
+        store.save(&snapshot).expect("snapshot saves");
+        let loaded = store
+            .load_latest()
+            .expect("snapshot loads")
+            .expect("snapshot exists");
+
+        assert_eq!(loaded.metadata.last_included_index, 42);
+        assert_eq!(loaded.metadata.last_included_term, 7);
+        assert_eq!(
+            loaded.metadata.configuration.voters(),
+            joint_configuration.voters()
+        );
+        assert_eq!(
+            loaded.metadata.configuration.voters_outgoing(),
+            joint_configuration.voters_outgoing()
+        );
+        assert_eq!(
+            loaded.metadata.configuration.learners(),
+            joint_configuration.learners()
+        );
+        assert!(loaded.metadata.configuration.is_joint());
+        assert_eq!(loaded.data, b"kv-state-bytes");
+        // The driver-level address book travels with the snapshot too, so
+        // a node that recovers across a compaction boundary still knows
+        // how to reach runtime-admitted peers.
+        assert_eq!(loaded.metadata.addresses, addresses);
 
         let _ = fs::remove_dir_all(directory);
     }

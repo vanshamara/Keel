@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use raft_core::{Config, NodeId};
+use raft_core::{Config, Configuration, NodeId};
 use raft_kv::server::{
     run_peer_outbox_link, RaftKvServer, RaftKvServerConfig, ServerStartError, SpawnedServer,
 };
@@ -118,33 +118,59 @@ async fn run_server_until_shutdown() -> Result<(), ServerBootError> {
     let raft_storage = RaftStorage::open_with_snapshot_dir(&wal_path, &snapshot_dir)
         .map_err(ServerBootError::Storage)?;
 
-    let node_config = Config::new(parsed_args.node_id, peer_ids);
-    let server_config = RaftKvServerConfig::new(node_config)
+    let node_config = Config::new(parsed_args.node_id);
+    let configuration = Configuration::single(peer_ids);
+    // Seed the address book from peers.toml. Runtime ConfChange entries
+    // will register any additional addresses for nodes admitted later.
+    let mut bootstrap_addresses: std::collections::BTreeMap<NodeId, String> =
+        std::collections::BTreeMap::new();
+    for peer in &cluster_config.peers {
+        bootstrap_addresses.insert(peer.node_id, peer.uri.clone());
+    }
+    let server_config = RaftKvServerConfig::new(node_config, configuration)
         .with_tick_interval(parsed_args.tick_interval)
-        .with_driver_batch_size(parsed_args.driver_batch_size);
+        .with_driver_batch_size(parsed_args.driver_batch_size)
+        .with_peer_addresses(bootstrap_addresses);
 
     let SpawnedServer {
         server: raft_kv_server,
         driver_handle,
         peer_outboxes,
+        mut new_peer_outboxes,
     } = RaftKvServer::spawn(server_config, raft_storage).map_err(ServerBootError::Start)?;
 
     for outbox in peer_outboxes {
-        let Some(remote_peer) = cluster_config
-            .peers
-            .iter()
-            .find(|peer| peer.node_id == outbox.peer_id)
-        else {
-            eprintln!(
-                "raftkvd: cluster config has no uri for peer id {}, skipping link",
-                outbox.peer_id
-            );
-            continue;
+        let remote_uri = if outbox.address.is_empty() {
+            // Older bootstrap path: fall back to peers.toml lookup.
+            match cluster_config
+                .peers
+                .iter()
+                .find(|peer| peer.node_id == outbox.peer_id)
+            {
+                Some(remote_peer) => remote_peer.uri.clone(),
+                None => {
+                    eprintln!(
+                        "raftkvd: cluster config has no uri for peer id {}, skipping link",
+                        outbox.peer_id
+                    );
+                    continue;
+                }
+            }
+        } else {
+            outbox.address.clone()
         };
-
-        let remote_uri = remote_peer.uri.clone();
         tokio::spawn(run_peer_outbox_link(outbox, remote_uri));
     }
+
+    // Drain runtime-admitted peer outboxes (from committed ConfChange entries)
+    // and spawn a new outbox-link task for each. The task exits naturally when
+    // the driver drops the new_peer_outboxes channel on shutdown.
+    tokio::spawn(async move {
+        while let Some(outbox) = new_peer_outboxes.recv().await {
+            let remote_uri = outbox.address.clone();
+            tokio::spawn(run_peer_outbox_link(outbox, remote_uri));
+        }
+    });
 
     let peer_service = GrpcPeerService::new(raft_kv_server.clone()).into_server();
     let kv_service = GrpcKvService::new(raft_kv_server).into_server();

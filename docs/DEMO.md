@@ -32,6 +32,12 @@ Show quorum behavior:
 bash docker/run_container_failure_quorum.sh
 ```
 
+Show membership changes:
+
+```sh
+bash docker/run_membership_demo.sh
+```
+
 Show stale-read refusal:
 
 ```sh
@@ -50,8 +56,9 @@ docker compose -f docker/docker-compose.yml down --volumes --remove-orphans
   driver do I/O.
 - Writes go through Raft and are persisted before responses are sent.
 - Reads use ReadIndex, so an old partitioned leader cannot serve stale data.
+- Membership changes go through joint consensus, so old and new voter sets
+  both agree before the cluster moves on.
 - The checker is part of the repo and can reject bad histories.
-- Static membership is the v1 boundary.
 
 ## Done When
 
@@ -60,3 +67,4 @@ docker compose -f docker/docker-compose.yml down --volumes --remove-orphans
 - `put` and `get` work.
 - The cluster serves at 3 of 5 reachable nodes.
 - The cluster refuses service at 2 of 5 reachable nodes.
+- The membership demo removes one voter and keeps serving.

@@ -1,12 +1,13 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use raft_core::{Config, NodeId};
+use raft_core::{ConfChangeSpec, Config, Configuration, NodeId};
 use raft_kv::server::{run_peer_outbox_link, RaftKvServer, RaftKvServerConfig, SpawnedServer};
 use raft_storage::raft::RaftStorage;
 use raft_transport::{
-    ClientKvCommand, ClientKvCommandOutcome, ClientKvOp, ClientReadIndexGet,
-    ClientReadIndexOutcome, GrpcKvClient, GrpcKvService, GrpcPeerService, PeerAddress,
+    ClientConfChangeOutcome, ClientConfChangeProposal, ClientKvCommand, ClientKvCommandOutcome,
+    ClientKvOp, ClientReadIndexGet, ClientReadIndexOutcome, GrpcKvClient, GrpcKvService,
+    GrpcPeerService, PeerAddress,
 };
 use tempfile::TempDir;
 use tokio::sync::oneshot;
@@ -124,14 +125,16 @@ impl GrpcCluster {
             let storage = RaftStorage::open_with_snapshot_dir(&wal_path, &snapshot_dir)
                 .expect("raft storage should open");
 
-            let node_config = Config::new(*node_id, node_ids.clone());
-            let server_config =
-                RaftKvServerConfig::new(node_config).with_tick_interval(Duration::from_millis(5));
+            let node_config = Config::new(*node_id);
+            let configuration = Configuration::single(node_ids.clone());
+            let server_config = RaftKvServerConfig::new(node_config, configuration)
+                .with_tick_interval(Duration::from_millis(5));
 
             let SpawnedServer {
                 server: raft_kv_server,
                 driver_handle,
                 peer_outboxes,
+                mut new_peer_outboxes,
             } = RaftKvServer::spawn(server_config, storage).expect("server should spawn");
 
             for outbox in peer_outboxes {
@@ -144,6 +147,15 @@ impl GrpcCluster {
                     remote_peer.uri.clone(),
                 )));
             }
+
+            // Drain any peer outboxes that ConfChange-applied entries create
+            // at runtime so the driver's bounded channel does not back up.
+            peer_link_handles.push(tokio::spawn(async move {
+                while let Some(outbox) = new_peer_outboxes.recv().await {
+                    let remote_uri = outbox.address.clone();
+                    tokio::spawn(run_peer_outbox_link(outbox, remote_uri));
+                }
+            }));
 
             let peer_service = GrpcPeerService::new(raft_kv_server.clone()).into_server();
             let kv_service = GrpcKvService::new(raft_kv_server).into_server();
@@ -334,4 +346,109 @@ fn follow_leader_hint(
     }
 
     (current_index + 1) % peers.len()
+}
+
+/// Push a `ProposeConfChange` over real gRPC against the cluster, following
+/// `NotLeader` hints until either the proposal commits or the deadline
+/// expires. Used by Phase 4 integration tests.
+async fn retry_propose_conf_change(
+    peers: &[PeerAddress],
+    spec: ConfChangeSpec,
+) -> ClientConfChangeOutcome {
+    let deadline = Instant::now() + OPERATION_DEADLINE;
+    let proposal = ClientConfChangeProposal { spec };
+    let mut peer_index = 0;
+
+    loop {
+        if Instant::now() >= deadline {
+            panic!("retry_propose_conf_change exhausted deadline");
+        }
+        let peer = &peers[peer_index];
+        let mut client = match GrpcKvClient::connect(peer.uri.clone()).await {
+            Ok(connected) => connected,
+            Err(_) => {
+                peer_index = (peer_index + 1) % peers.len();
+                tokio::time::sleep(CLIENT_RETRY_DELAY).await;
+                continue;
+            }
+        };
+        match client.send_propose_conf_change(proposal.clone()).await {
+            Ok(ClientConfChangeOutcome::NotLeader { leader_id }) => {
+                peer_index = follow_leader_hint(peers, leader_id, peer_index);
+                tokio::time::sleep(CLIENT_RETRY_DELAY).await;
+            }
+            Ok(outcome) => return outcome,
+            Err(_) => {
+                peer_index = (peer_index + 1) % peers.len();
+                tokio::time::sleep(CLIENT_RETRY_DELAY).await;
+            }
+        }
+    }
+}
+
+async fn fetch_configuration_snapshot(
+    peers: &[PeerAddress],
+) -> raft_transport::ClusterConfigurationSnapshot {
+    let deadline = Instant::now() + OPERATION_DEADLINE;
+    let mut peer_index = 0;
+    loop {
+        if Instant::now() >= deadline {
+            panic!("fetch_configuration_snapshot exhausted deadline");
+        }
+        let peer = &peers[peer_index];
+        match GrpcKvClient::connect(peer.uri.clone()).await {
+            Ok(mut client) => match client.get_configuration().await {
+                Ok(snapshot) => return snapshot,
+                Err(_) => {
+                    peer_index = (peer_index + 1) % peers.len();
+                    tokio::time::sleep(CLIENT_RETRY_DELAY).await;
+                }
+            },
+            Err(_) => {
+                peer_index = (peer_index + 1) % peers.len();
+                tokio::time::sleep(CLIENT_RETRY_DELAY).await;
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grpc_propose_conf_change_admits_a_new_learner_over_the_wire() {
+    let cluster = GrpcCluster::spawn(vec![1, 2, 3]).await;
+
+    // The committee starts as voters {1, 2, 3}. Admit node 99 as a learner
+    // via the real gRPC RPC; the address points at an unbound port so the
+    // outbox-link task can never actually reach the new node, but the
+    // existing 3 voters can still commit the membership entry on their own.
+    let outcome = retry_propose_conf_change(
+        &cluster.peers,
+        ConfChangeSpec::AddLearner {
+            id: 99,
+            address: "http://127.0.0.1:1".to_owned(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(outcome, ClientConfChangeOutcome::Committed { .. }),
+        "AddLearner should commit over gRPC: got {outcome:?}"
+    );
+
+    // GetConfiguration must reflect the new learner and address.
+    let snapshot = fetch_configuration_snapshot(&cluster.peers).await;
+    assert!(
+        snapshot.learners.contains(&99),
+        "configuration should list node 99 as a learner: {:?}",
+        snapshot.learners
+    );
+    assert!(
+        snapshot.voters_outgoing.is_empty(),
+        "AddLearner should not produce a joint configuration"
+    );
+    assert_eq!(
+        snapshot.addresses.get(&99).map(String::as_str),
+        Some("http://127.0.0.1:1"),
+        "GetConfiguration should expose the new learner's address"
+    );
+
+    cluster.shutdown().await;
 }

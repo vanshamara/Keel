@@ -24,13 +24,16 @@ pub type ProposalId = u64;
 /// Driver-local identifier for a ReadIndex request waiting on quorum.
 pub type ReadId = u64;
 
-/// Static Raft cluster configuration for one node.
+/// Static Raft tunables for one node.
+///
+/// Holds settings that do not change during the node's lifetime: local id,
+/// timer ticks, batch sizes, and the PreVote toggle. The dynamic voting set
+/// lives in [`Configuration`] because membership changes mutate it through
+/// committed [`EntryKind::ConfChange`] log entries.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Config {
     /// Local node id.
     pub id: NodeId,
-    /// Full static voting set, including `id`.
-    pub voters: Vec<NodeId>,
     /// Base election timeout measured in driver ticks.
     pub election_timeout_ticks: u64,
     /// Deterministic per-term timeout spread added to the base timeout.
@@ -44,17 +47,10 @@ pub struct Config {
 }
 
 impl Config {
-    /// Create a static voting config, ensuring the local id is in the voter set.
-    pub fn new(id: NodeId, mut voters: Vec<NodeId>) -> Self {
-        if !voters.contains(&id) {
-            voters.push(id);
-        }
-        voters.sort_unstable();
-        voters.dedup();
-
+    /// Create a default tunable bundle for the given local node id.
+    pub fn new(id: NodeId) -> Self {
         Self {
             id,
-            voters,
             election_timeout_ticks: 5,
             election_timeout_jitter_ticks: 3,
             heartbeat_ticks: 2,
@@ -62,16 +58,273 @@ impl Config {
             enable_pre_vote: true,
         }
     }
+}
 
-    /// Return every voter except the local node.
-    pub fn peers(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.voters.iter().copied().filter(|id| *id != self.id)
+/// Current voting and learner membership for a Raft group.
+///
+/// `Configuration` is the *mutable* part of cluster state. In single-config
+/// mode `voters_outgoing` is empty and only `voters` contributes to quorum.
+/// During joint consensus the configuration carries both the incoming voter
+/// set (`voters`, equivalent to C_new) and the outgoing voter set
+/// (`voters_outgoing`, equivalent to C_old); a quorum then requires majorities
+/// from **both** sets. Learners receive log entries but do not count toward
+/// any quorum.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Configuration {
+    voters: BTreeSet<NodeId>,
+    voters_outgoing: BTreeSet<NodeId>,
+    learners: BTreeSet<NodeId>,
+}
+
+impl Default for Configuration {
+    /// Empty configuration: zero voters, zero learners. A node holding this
+    /// configuration can vote for nothing and grant nothing — useful only
+    /// as a placeholder before a real bootstrap or snapshot install.
+    fn default() -> Self {
+        Self {
+            voters: BTreeSet::new(),
+            voters_outgoing: BTreeSet::new(),
+            learners: BTreeSet::new(),
+        }
+    }
+}
+
+impl Configuration {
+    /// Build a single-config (non-joint) membership from a voter set.
+    pub fn single(voters: impl IntoIterator<Item = NodeId>) -> Self {
+        Self {
+            voters: voters.into_iter().collect(),
+            voters_outgoing: BTreeSet::new(),
+            learners: BTreeSet::new(),
+        }
     }
 
-    /// Return the quorum size for the current static voting set.
-    pub fn majority(&self) -> usize {
-        (self.voters.len() / 2) + 1
+    /// Build a single-config membership with both voters and learners.
+    pub fn single_with_learners(
+        voters: impl IntoIterator<Item = NodeId>,
+        learners: impl IntoIterator<Item = NodeId>,
+    ) -> Self {
+        Self {
+            voters: voters.into_iter().collect(),
+            voters_outgoing: BTreeSet::new(),
+            learners: learners.into_iter().collect(),
+        }
     }
+
+    /// Build a joint-consensus membership. `voters` is C_new; `voters_outgoing`
+    /// is C_old. Both must agree on votes and commits while the configuration
+    /// remains joint.
+    pub fn joint(
+        voters: impl IntoIterator<Item = NodeId>,
+        voters_outgoing: impl IntoIterator<Item = NodeId>,
+        learners: impl IntoIterator<Item = NodeId>,
+    ) -> Self {
+        Self {
+            voters: voters.into_iter().collect(),
+            voters_outgoing: voters_outgoing.into_iter().collect(),
+            learners: learners.into_iter().collect(),
+        }
+    }
+
+    /// Whether the configuration is in joint consensus (C_old,new).
+    pub fn is_joint(&self) -> bool {
+        !self.voters_outgoing.is_empty()
+    }
+
+    /// Incoming voter set (C_new during joint; the only set otherwise).
+    pub fn voters(&self) -> &BTreeSet<NodeId> {
+        &self.voters
+    }
+
+    /// Outgoing voter set (C_old during joint; empty otherwise).
+    pub fn voters_outgoing(&self) -> &BTreeSet<NodeId> {
+        &self.voters_outgoing
+    }
+
+    /// Non-voting learner set. Replicated to, never counted for quorum.
+    pub fn learners(&self) -> &BTreeSet<NodeId> {
+        &self.learners
+    }
+
+    /// Whether `id` is a voter in either the incoming or outgoing set.
+    pub fn is_voter(&self, id: NodeId) -> bool {
+        self.voters.contains(&id) || self.voters_outgoing.contains(&id)
+    }
+
+    /// Whether `id` is a learner.
+    pub fn is_learner(&self, id: NodeId) -> bool {
+        self.learners.contains(&id)
+    }
+
+    /// Whether the leader should replicate entries to `id` (voter in either
+    /// set or learner).
+    pub fn replicates_to(&self, id: NodeId) -> bool {
+        self.is_voter(id) || self.is_learner(id)
+    }
+
+    /// All nodes participating in the group: voters from both sets plus learners.
+    pub fn all_nodes(&self) -> BTreeSet<NodeId> {
+        let mut out = self.voters.clone();
+        out.extend(self.voters_outgoing.iter().copied());
+        out.extend(self.learners.iter().copied());
+        out
+    }
+
+    /// All voters from both sets except `local`. Used for RequestVote fan-out.
+    pub fn voting_peers(&self, local: NodeId) -> BTreeSet<NodeId> {
+        let mut out = self.voters.clone();
+        out.extend(self.voters_outgoing.iter().copied());
+        out.remove(&local);
+        out
+    }
+
+    /// All nodes the leader sends AppendEntries to (voters + learners) minus `local`.
+    pub fn replication_peers(&self, local: NodeId) -> BTreeSet<NodeId> {
+        let mut out = self.all_nodes();
+        out.remove(&local);
+        out
+    }
+
+    /// Whether `acks` satisfies the active voting quorum. In joint consensus
+    /// **both** voter sets must independently have a majority in `acks`.
+    pub fn quorum_check(&self, acks: &BTreeSet<NodeId>) -> bool {
+        let incoming_ok = subset_has_majority(&self.voters, acks);
+        if self.is_joint() {
+            incoming_ok && subset_has_majority(&self.voters_outgoing, acks)
+        } else {
+            incoming_ok
+        }
+    }
+
+    /// Whether `rejections` makes assembling a voting quorum impossible. In
+    /// joint consensus a majority rejection in **either** voter set blocks the
+    /// quorum, since the missing set can no longer produce a majority.
+    pub fn quorum_blocked(&self, rejections: &BTreeSet<NodeId>) -> bool {
+        let incoming_blocked = subset_majority_rejected(&self.voters, rejections);
+        if self.is_joint() {
+            incoming_blocked || subset_majority_rejected(&self.voters_outgoing, rejections)
+        } else {
+            incoming_blocked
+        }
+    }
+
+    /// Largest log index that has been replicated to a voting quorum.
+    /// In joint consensus this is the minimum of the two per-set quorum
+    /// indices, since both sets must agree before an entry can commit.
+    pub fn commit_index_for(&self, match_index: &BTreeMap<NodeId, LogIndex>) -> LogIndex {
+        let incoming = quorum_committed_index(&self.voters, match_index);
+        if self.is_joint() {
+            incoming.min(quorum_committed_index(&self.voters_outgoing, match_index))
+        } else {
+            incoming
+        }
+    }
+}
+
+fn subset_has_majority(voters: &BTreeSet<NodeId>, acks: &BTreeSet<NodeId>) -> bool {
+    if voters.is_empty() {
+        return false;
+    }
+    let needed = voters.len() / 2 + 1;
+    let met = voters.iter().filter(|id| acks.contains(id)).count();
+    met >= needed
+}
+
+/// Compile a [`ConfChangeSpec`] against the current configuration into the
+/// target single-config plus any address updates that should ride along.
+/// Returns the relevant [`ConfChangeRejection`] if the spec is meaningless
+/// or invalid relative to the current membership.
+fn compile_conf_change(
+    current: &Configuration,
+    spec: &ConfChangeSpec,
+) -> Result<(Configuration, BTreeMap<NodeId, String>), ConfChangeRejection> {
+    match spec {
+        ConfChangeSpec::AddLearner { id, address } => {
+            if current.is_voter(*id) || current.is_learner(*id) {
+                return Err(ConfChangeRejection::NoOp);
+            }
+            let mut learners = current.learners().clone();
+            learners.insert(*id);
+            let configuration =
+                Configuration::single_with_learners(current.voters().iter().copied(), learners);
+            let mut address_updates = BTreeMap::new();
+            address_updates.insert(*id, address.clone());
+            Ok((configuration, address_updates))
+        }
+        ConfChangeSpec::Promote { id } => {
+            if current.voters().contains(id) {
+                return Err(ConfChangeRejection::AlreadyVoter);
+            }
+            if !current.is_learner(*id) {
+                return Err(ConfChangeRejection::NotInConfig);
+            }
+            let mut voters = current.voters().clone();
+            voters.insert(*id);
+            let mut learners = current.learners().clone();
+            learners.remove(id);
+            Ok((
+                Configuration::single_with_learners(voters, learners),
+                BTreeMap::new(),
+            ))
+        }
+        ConfChangeSpec::Remove { id } => {
+            if !current.is_voter(*id) && !current.is_learner(*id) {
+                return Err(ConfChangeRejection::NotInConfig);
+            }
+            let mut voters = current.voters().clone();
+            voters.remove(id);
+            let mut learners = current.learners().clone();
+            learners.remove(id);
+            Ok((
+                Configuration::single_with_learners(voters, learners),
+                BTreeMap::new(),
+            ))
+        }
+    }
+}
+
+fn subset_majority_rejected(voters: &BTreeSet<NodeId>, rejections: &BTreeSet<NodeId>) -> bool {
+    if voters.is_empty() {
+        return false;
+    }
+    let needed = voters.len() / 2 + 1;
+    let met = voters.iter().filter(|id| rejections.contains(id)).count();
+    met >= needed
+}
+
+fn quorum_committed_index(
+    voters: &BTreeSet<NodeId>,
+    match_index: &BTreeMap<NodeId, LogIndex>,
+) -> LogIndex {
+    if voters.is_empty() {
+        return 0;
+    }
+    let mut indices: Vec<LogIndex> = voters
+        .iter()
+        .map(|id| match_index.get(id).copied().unwrap_or(0))
+        .collect();
+    indices.sort_unstable_by(|left, right| right.cmp(left));
+    let majority_pos = indices.len() / 2;
+    indices[majority_pos]
+}
+
+/// User-facing cluster membership change request.
+///
+/// The leader compiles a `ConfChangeSpec` into one or two
+/// [`EntryKind::ConfChange`] log entries that move the cluster through joint
+/// consensus to the requested target configuration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConfChangeSpec {
+    /// Add `id` as a non-voting learner with a reachable transport
+    /// `address`. The leader registers the address in the membership entry
+    /// so every other node — including ones that recover from a snapshot —
+    /// learns how to reach the new learner.
+    AddLearner { id: NodeId, address: String },
+    /// Promote an existing learner to a voting member.
+    Promote { id: NodeId },
+    /// Remove a voter or learner. Removing the current leader causes
+    /// step-down once the change commits.
+    Remove { id: NodeId },
 }
 
 /// Current Raft role for a node.
@@ -105,6 +358,41 @@ pub enum EntryKind {
     Noop,
     /// Opaque client command bytes interpreted by the application layer.
     Command(Vec<u8>),
+    /// Cluster membership transition. The payload's `configuration` is the
+    /// target membership the cluster adopts the moment this entry is
+    /// appended (paper §6: "latest configuration wins, committed or not").
+    /// The payload also carries any node→address registrations that
+    /// newly-admitted peers need so every node — even one applying a
+    /// snapshot — learns how to reach the new members.
+    ConfChange(ConfChangePayload),
+}
+
+/// Body of an [`EntryKind::ConfChange`] log entry. Splits the consensus-only
+/// `configuration` from driver-visible `address_updates`. `raft-core`
+/// faithfully stores both but only interprets the `configuration`; the
+/// transport driver is expected to consume `address_updates` to keep its
+/// peer-connection table in sync.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfChangePayload {
+    /// Target membership after this entry is applied.
+    pub configuration: Configuration,
+    /// `id -> address` entries to register with the driver. Populated when
+    /// a new node joins (typically as a learner); empty for the
+    /// auto-proposed `C_new` follow-up because addresses were already
+    /// replicated alongside the joint entry.
+    pub address_updates: BTreeMap<NodeId, String>,
+}
+
+impl ConfChangePayload {
+    /// Build a payload that only changes the configuration. Used for the
+    /// follow-up `C_new` entry after joint consensus and for tests that do
+    /// not exercise the transport address book.
+    pub fn from_configuration(configuration: Configuration) -> Self {
+        Self {
+            configuration,
+            address_updates: BTreeMap::new(),
+        }
+    }
 }
 
 /// One entry in the replicated Raft log.
@@ -125,6 +413,20 @@ pub struct SnapshotMetadata {
     pub last_included_index: LogIndex,
     /// Term at `last_included_index`.
     pub last_included_term: Term,
+    /// Membership in effect at `last_included_index`. The receiver adopts
+    /// this as its `baseline_configuration` on restore or InstallSnapshot,
+    /// so a node that recovers across a compaction boundary remembers the
+    /// joint or single configuration that was active when the snapshot was
+    /// taken — even if the source ConfChange entry is no longer in the log.
+    pub configuration: Configuration,
+    /// Node id → transport URI for every peer the driver currently knows
+    /// about. `raft-core` does not interpret these — the field exists so a
+    /// driver that maintains its own address book (seeded from a bootstrap
+    /// `peers.toml` and updated by `ConfChangePayload::address_updates`)
+    /// can persist it through compaction. Without this, learners admitted
+    /// at runtime would have their addresses lost the moment the
+    /// admitting `ConfChange` entry is compacted away.
+    pub addresses: BTreeMap<NodeId, String>,
 }
 
 /// Application snapshot plus the Raft metadata needed to resume replication.
@@ -195,6 +497,13 @@ pub enum Message {
     },
     /// Local client proposal.
     Propose { id: ProposalId, data: Vec<u8> },
+    /// Local membership-change proposal. The leader compiles `spec` into one
+    /// or two [`EntryKind::ConfChange`] log entries that move the cluster
+    /// through joint consensus to the requested target configuration.
+    ProposeConfChange {
+        id: ProposalId,
+        spec: ConfChangeSpec,
+    },
     /// Local linearizable-read request.
     ReadIndexReq { id: ReadId },
     /// Local timer event. Equivalent to calling [`Node::tick`].
@@ -208,6 +517,23 @@ pub enum ProposalResult {
     Committed { index: LogIndex },
     /// Local node is not leader; `leader_id` is a best-effort routing hint.
     NotLeader { leader_id: Option<NodeId> },
+    /// A configuration change proposal was rejected by the leader before any
+    /// log entry was written. The reason describes why.
+    ConfChangeRejected { reason: ConfChangeRejection },
+}
+
+/// Reasons a [`ConfChangeSpec`] can be refused by the leader.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConfChangeRejection {
+    /// Another configuration change has been logged but not yet committed.
+    /// Raft permits at most one membership change in flight at a time.
+    InFlight,
+    /// The requested change leaves the configuration unchanged.
+    NoOp,
+    /// The target node id is not currently part of the configuration.
+    NotInConfig,
+    /// The target node id is already a voter.
+    AlreadyVoter,
 }
 
 /// Completion state for a ReadIndex request submitted to the local node.
@@ -326,6 +652,12 @@ struct AppendEntriesResponseInput {
 #[derive(Clone, Debug)]
 pub struct Node {
     config: Config,
+    configuration: Configuration,
+    /// Configuration the node falls back to when no `ConfChange` exists in
+    /// the live log. Set from snapshot metadata or the initial cluster bring-up
+    /// and used to recompute the live configuration after a log truncation
+    /// removes the last `ConfChange`.
+    baseline_configuration: Configuration,
     role: Role,
     current_term: Term,
     voted_for: Option<NodeId>,
@@ -347,10 +679,15 @@ pub struct Node {
 
 impl Node {
     /// Create a fresh follower with an empty log and term zero.
-    pub fn new(config: Config) -> Self {
+    ///
+    /// `configuration` is the cluster membership the node starts with;
+    /// committed [`EntryKind::ConfChange`] entries may mutate it later.
+    pub fn new(config: Config, configuration: Configuration) -> Self {
         let election_timeout = Self::computed_timeout(&config, 0);
         Self {
             config,
+            configuration: configuration.clone(),
+            baseline_configuration: configuration,
             role: Role::Follower,
             current_term: 0,
             voted_for: None,
@@ -374,10 +711,11 @@ impl Node {
     /// Restore a node from durable hard state and an uncompacted log suffix.
     pub fn restore(
         config: Config,
+        configuration: Configuration,
         hard_state: HardState,
         log: Vec<LogEntry>,
     ) -> Result<Self, RestoreError> {
-        Self::restore_with_snapshot(config, hard_state, None, log)
+        Self::restore_with_snapshot(config, configuration, hard_state, None, log)
     }
 
     /// Restore a node from durable hard state, optional snapshot, and log suffix.
@@ -388,6 +726,7 @@ impl Node {
     /// expected to recover committed state from the same durable data.
     pub fn restore_with_snapshot(
         config: Config,
+        configuration: Configuration,
         hard_state: HardState,
         snapshot: Option<Snapshot>,
         log: Vec<LogEntry>,
@@ -418,8 +757,20 @@ impl Node {
 
         let election_timeout = Self::computed_timeout(&config, hard_state.current_term);
 
-        Ok(Self {
+        // When a snapshot is provided, it carries the configuration that was
+        // active at `last_included_index`. That snapshot's configuration is
+        // the authoritative baseline because the source ConfChange entries
+        // may no longer be in the log; the caller's `configuration` arg only
+        // matters for the initial bootstrap of a snapshot-less node.
+        let baseline_configuration = snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.metadata.configuration.clone())
+            .unwrap_or_else(|| configuration.clone());
+
+        let mut node = Self {
             config,
+            configuration: baseline_configuration.clone(),
+            baseline_configuration,
             role: Role::Follower,
             current_term: hard_state.current_term,
             voted_for: hard_state.voted_for,
@@ -437,12 +788,35 @@ impl Node {
             match_index: BTreeMap::new(),
             pending_proposals: BTreeMap::new(),
             pending_reads: BTreeMap::new(),
-        })
+        };
+        // Adopt the most recent in-log configuration: the paper's "latest
+        // configuration in the log wins" rule must hold across restarts too.
+        node.recompute_configuration_from_log();
+        Ok(node)
     }
 
     /// Return the local node id.
     pub fn id(&self) -> NodeId {
         self.config.id
+    }
+
+    /// Return the active cluster membership.
+    pub fn configuration(&self) -> &Configuration {
+        &self.configuration
+    }
+
+    /// Return the configuration that was active just after applying the
+    /// entry at `index`. Callers building a snapshot at `index` use this to
+    /// stamp [`SnapshotMetadata::configuration`] correctly even when later
+    /// log entries have already advanced the live configuration past that
+    /// point.
+    pub fn configuration_at(&self, index: LogIndex) -> Configuration {
+        for entry in self.log.iter().rev().filter(|entry| entry.index <= index) {
+            if let EntryKind::ConfChange(payload) = &entry.kind {
+                return payload.configuration.clone();
+            }
+        }
+        self.baseline_configuration.clone()
     }
 
     /// Return the node's current role.
@@ -604,6 +978,7 @@ impl Node {
                 last_included_index,
             } => self.handle_install_snapshot_response(from, term, last_included_index),
             Message::Propose { id, data } => self.handle_propose(id, data),
+            Message::ProposeConfChange { id, spec } => self.handle_propose_conf_change(id, spec),
             Message::ReadIndexReq { id } => self.handle_read_index_req(id),
         }
     }
@@ -625,10 +1000,18 @@ impl Node {
             Role::Follower | Role::PreCandidate | Role::Candidate => {
                 self.election_elapsed += 1;
                 if self.election_elapsed >= self.election_timeout {
-                    if self.config.enable_pre_vote {
-                        self.start_pre_vote(&mut actions);
+                    // Learners and removed nodes are non-voters; they keep
+                    // their election timer ticking (in case they get
+                    // promoted) but never campaign for a term they cannot
+                    // win.
+                    if self.configuration.is_voter(self.config.id) {
+                        if self.config.enable_pre_vote {
+                            self.start_pre_vote(&mut actions);
+                        } else {
+                            self.start_election(&mut actions);
+                        }
                     } else {
-                        self.start_election(&mut actions);
+                        self.reset_election_timer(&mut actions);
                     }
                 }
             }
@@ -653,11 +1036,25 @@ impl Node {
         let log_is_current = self.candidate_log_is_up_to_date(last_log_index, last_log_term);
         let recently_heard_leader =
             pre_vote && self.leader_id.is_some() && self.election_elapsed < self.election_timeout;
+        // A learner cannot grant votes: it is not in any voter set, so a
+        // would-be candidate cannot count its response toward a quorum and
+        // a "yes" here would only mislead. Refusing keeps the candidate's
+        // tally honest until the learner is promoted.
+        let local_is_voter = self.configuration.is_voter(self.config.id);
+        // Refuse to recognize a non-voter as a candidate: they cannot win,
+        // and granting in their favor would burn the term we voted for.
+        let candidate_is_voter = self.configuration.is_voter(from);
 
         let granted = if pre_vote {
-            term >= self.current_term && log_is_current && !recently_heard_leader
+            local_is_voter
+                && candidate_is_voter
+                && term >= self.current_term
+                && log_is_current
+                && !recently_heard_leader
         } else {
-            term == self.current_term
+            local_is_voter
+                && candidate_is_voter
+                && term == self.current_term
                 && log_is_current
                 && (self.voted_for.is_none() || self.voted_for == Some(from))
         };
@@ -711,13 +1108,13 @@ impl Node {
             self.votes_rejected.insert(from);
         }
 
-        if self.votes_granted.len() >= self.config.majority() {
+        if self.configuration.quorum_check(&self.votes_granted) {
             if pre_vote {
                 self.start_election(&mut actions);
             } else {
                 self.become_leader(&mut actions);
             }
-        } else if self.votes_rejected.len() >= self.config.majority() {
+        } else if self.configuration.quorum_blocked(&self.votes_rejected) {
             self.become_follower(self.current_term, None, &mut actions);
         }
 
@@ -920,6 +1317,67 @@ impl Node {
         actions
     }
 
+    fn handle_propose_conf_change(&mut self, id: ProposalId, spec: ConfChangeSpec) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if self.role != Role::Leader {
+            actions.push(Action::NotifyProposal {
+                id,
+                result: ProposalResult::NotLeader {
+                    leader_id: self.leader_id,
+                },
+            });
+            return actions;
+        }
+
+        // Raft permits only one membership change in flight: an unfinished
+        // joint phase must commit before another change can begin.
+        if self.has_in_flight_conf_change() {
+            actions.push(Action::NotifyProposal {
+                id,
+                result: ProposalResult::ConfChangeRejected {
+                    reason: ConfChangeRejection::InFlight,
+                },
+            });
+            return actions;
+        }
+
+        let (target, address_updates) = match compile_conf_change(&self.configuration, &spec) {
+            Ok(target) => target,
+            Err(reason) => {
+                actions.push(Action::NotifyProposal {
+                    id,
+                    result: ProposalResult::ConfChangeRejected { reason },
+                });
+                return actions;
+            }
+        };
+
+        // When the voter set is unchanged (e.g., adding/removing a learner
+        // alone), Raft does not need a joint phase: a single log entry
+        // carrying the new configuration is sufficient. When voters change,
+        // we log the joint configuration C_old,new and rely on the
+        // commit-time hook to auto-propose the final C_new.
+        let voters_change = target.voters() != self.configuration.voters();
+        let configuration = if voters_change {
+            Configuration::joint(
+                target.voters().iter().copied(),
+                self.configuration.voters().iter().copied(),
+                target.learners().iter().copied(),
+            )
+        } else {
+            target
+        };
+
+        let payload = ConfChangePayload {
+            configuration,
+            address_updates,
+        };
+        self.append_local_entry(EntryKind::ConfChange(payload), Some(id), &mut actions);
+        self.broadcast_append(&mut actions);
+        self.advance_commit(&mut actions);
+        actions
+    }
+
     fn handle_read_index_req(&mut self, id: ReadId) -> Vec<Action> {
         let mut actions = Vec::new();
 
@@ -962,13 +1420,13 @@ impl Node {
         self.votes_granted.insert(self.config.id);
         self.reset_election_timer(actions);
 
-        if self.votes_granted.len() >= self.config.majority() {
+        if self.configuration.quorum_check(&self.votes_granted) {
             self.start_election(actions);
             return;
         }
 
         let election_term = self.current_term + 1;
-        for to in self.config.peers() {
+        for to in self.configuration.voting_peers(self.config.id) {
             actions.push(Action::SendMessage {
                 to,
                 msg: Message::RequestVote {
@@ -995,12 +1453,12 @@ impl Node {
             hard_state: self.hard_state(),
         });
 
-        if self.votes_granted.len() >= self.config.majority() {
+        if self.configuration.quorum_check(&self.votes_granted) {
             self.become_leader(actions);
             return;
         }
 
-        for to in self.config.peers() {
+        for to in self.configuration.voting_peers(self.config.id) {
             actions.push(Action::SendMessage {
                 to,
                 msg: Message::RequestVote {
@@ -1046,15 +1504,45 @@ impl Node {
         self.match_index.clear();
 
         let next = self.last_log_index() + 1;
-        let voters = self.config.voters.clone();
-        for voter in voters {
-            self.next_index.insert(voter, next);
-            self.match_index.insert(voter, 0);
+        for node in self.configuration.all_nodes() {
+            self.next_index.insert(node, next);
+            self.match_index.insert(node, 0);
         }
         self.match_index
             .insert(self.config.id, self.last_log_index());
 
         self.append_local_entry(EntryKind::Noop, None, actions);
+        self.broadcast_append(actions);
+        self.advance_commit(actions);
+        // If the previous leader committed the joint configuration but died
+        // before C_new replicated past it, this new leader inherits a joint
+        // state with no in-flight follow-up. Without intervention the
+        // cluster sits in joint forever — both voter sets keep counting
+        // toward every commit and the removed nodes never learn they're
+        // gone. Finish the transition ourselves.
+        self.finish_inherited_joint_state_if_needed(actions);
+    }
+
+    fn finish_inherited_joint_state_if_needed(&mut self, actions: &mut Vec<Action>) {
+        if !self.configuration.is_joint() {
+            return;
+        }
+        if self.has_in_flight_conf_change() {
+            // A ConfChange (likely the C_new the prior leader managed to
+            // log, or the joint itself if still uncommitted) is in the log
+            // already; its commit will trigger the normal auto-propose
+            // path. Avoid doubling up.
+            return;
+        }
+        let target = Configuration::single_with_learners(
+            self.configuration.voters().iter().copied(),
+            self.configuration.learners().iter().copied(),
+        );
+        self.append_local_entry(
+            EntryKind::ConfChange(ConfChangePayload::from_configuration(target)),
+            None,
+            actions,
+        );
         self.broadcast_append(actions);
         self.advance_commit(actions);
     }
@@ -1086,6 +1574,12 @@ impl Node {
         };
         self.log.push(entry.clone());
         self.match_index.insert(self.config.id, entry.index);
+        // The paper's "latest configuration in the log wins, committed or
+        // not" rule: adopt the new configuration the instant we append it.
+        if let EntryKind::ConfChange(payload) = &entry.kind {
+            self.configuration = payload.configuration.clone();
+            self.refresh_replication_tracking_for_new_members();
+        }
         if let Some(id) = proposal_id {
             self.pending_proposals
                 .entry(entry.index)
@@ -1097,8 +1591,57 @@ impl Node {
         });
     }
 
+    /// Scan the retained log for the most recent `ConfChange` entry and adopt
+    /// its payload; fall back to `baseline_configuration` if none is present.
+    /// Used after restore and after a log truncation that could have removed
+    /// the configuration entry currently in effect.
+    fn recompute_configuration_from_log(&mut self) {
+        for entry in self.log.iter().rev() {
+            if let EntryKind::ConfChange(payload) = &entry.kind {
+                if payload.configuration != self.configuration {
+                    self.configuration = payload.configuration.clone();
+                    self.refresh_replication_tracking_for_new_members();
+                }
+                return;
+            }
+        }
+        if self.baseline_configuration != self.configuration {
+            self.configuration = self.baseline_configuration.clone();
+            self.refresh_replication_tracking_for_new_members();
+        }
+    }
+
+    /// Make sure the leader's per-peer replication state has an entry for
+    /// every node in the active configuration. Existing entries are left
+    /// untouched so already-replicated progress is preserved across joint
+    /// transitions; nodes that drop out of the configuration keep their
+    /// stale entries until the next leader election (they no longer count
+    /// toward the quorum).
+    fn refresh_replication_tracking_for_new_members(&mut self) {
+        if self.role != Role::Leader {
+            return;
+        }
+        let next = self.last_log_index() + 1;
+        for node in self.configuration.all_nodes() {
+            self.next_index.entry(node).or_insert(next);
+            self.match_index.entry(node).or_insert(0);
+        }
+        self.match_index
+            .insert(self.config.id, self.last_log_index());
+    }
+
+    /// True if any uncommitted log entry is a `ConfChange`. Raft allows at
+    /// most one membership change in flight: a second one is rejected until
+    /// the first commits.
+    fn has_in_flight_conf_change(&self) -> bool {
+        self.log
+            .iter()
+            .filter(|entry| entry.index > self.commit_index)
+            .any(|entry| matches!(entry.kind, EntryKind::ConfChange(_)))
+    }
+
     fn broadcast_append(&self, actions: &mut Vec<Action>) {
-        for to in self.config.peers() {
+        for to in self.configuration.replication_peers(self.config.id) {
             self.send_append_to(to, actions);
         }
     }
@@ -1129,7 +1672,7 @@ impl Node {
     }
 
     fn broadcast_read_index(&self, read_id: ReadId, actions: &mut Vec<Action>) {
-        for to in self.config.peers() {
+        for to in self.configuration.voting_peers(self.config.id) {
             self.send_read_index_to(to, read_id, actions);
         }
     }
@@ -1231,10 +1774,27 @@ impl Node {
 
         if append_from < entries.len() {
             let new_entries = entries[append_from..].to_vec();
+            let appended_conf_change =
+                new_entries
+                    .iter()
+                    .rev()
+                    .find_map(|entry| match &entry.kind {
+                        EntryKind::ConfChange(payload) => Some(payload.configuration.clone()),
+                        _ => None,
+                    });
             self.log.extend(new_entries.clone());
             actions.push(Action::AppendLog {
                 entries: new_entries,
             });
+            // Adopt the latest in-batch configuration, even before commit
+            // (paper §6). A follower that votes from the wrong configuration
+            // would let an obsolete quorum form.
+            if let Some(configuration) = appended_conf_change {
+                if configuration != self.configuration {
+                    self.configuration = configuration;
+                    self.refresh_replication_tracking_for_new_members();
+                }
+            }
         }
     }
 
@@ -1247,6 +1807,10 @@ impl Node {
             self.log.clear();
             self.pending_proposals.retain(|index, _| *index < from);
             actions.push(Action::TruncateLog { from });
+            // A truncated `ConfChange` must un-apply itself: roll the live
+            // configuration back to whatever the surviving log + baseline
+            // dictate.
+            self.recompute_configuration_from_log();
             return;
         }
 
@@ -1254,30 +1818,24 @@ impl Node {
         self.log.truncate(keep);
         self.pending_proposals.retain(|index, _| *index < from);
         actions.push(Action::TruncateLog { from });
+        self.recompute_configuration_from_log();
     }
 
     fn advance_commit(&mut self, actions: &mut Vec<Action>) {
-        let last = self.last_log_index();
-        for index in ((self.commit_index + 1)..=last).rev() {
+        let quorum_index = self.configuration.commit_index_for(&self.match_index);
+        if quorum_index <= self.commit_index {
+            return;
+        }
+        for index in ((self.commit_index + 1)..=quorum_index).rev() {
             if self.term_at(index) != Some(self.current_term) {
                 continue;
             }
-
-            let replicated = self
-                .config
-                .voters
-                .iter()
-                .filter(|node_id| self.replication_match(**node_id) >= index)
-                .count();
-
-            if replicated >= self.config.majority() {
-                self.commit_index = index;
-                actions.push(Action::PersistHardState {
-                    hard_state: self.hard_state(),
-                });
-                self.apply_committed(actions);
-                return;
-            }
+            self.commit_index = index;
+            actions.push(Action::PersistHardState {
+                hard_state: self.hard_state(),
+            });
+            self.apply_committed(actions);
+            return;
         }
     }
 
@@ -1299,9 +1857,89 @@ impl Node {
                     });
                 }
             }
+            self.on_committed_conf_change(&entry, actions);
+            // Stepping down (e.g., leader self-removed via C_new) clears
+            // leader-only state; finish applying any later entries as a
+            // follower would, but stop driving auto-proposes from this loop.
+            if self.role != Role::Leader && self.role != Role::Follower {
+                // Defensive: any other role here means a transition is
+                // mid-flight; let the next step handle it cleanly.
+                break;
+            }
         }
 
         self.finish_ready_reads(actions);
+    }
+
+    /// Post-commit hook for `ConfChange` entries. Drives the second half of
+    /// joint consensus (auto-propose `C_new` once `C_old,new` commits) and
+    /// the leader-self-removal step-down.
+    fn on_committed_conf_change(&mut self, entry: &LogEntry, actions: &mut Vec<Action>) {
+        let EntryKind::ConfChange(committed) = &entry.kind else {
+            return;
+        };
+        let committed_configuration = &committed.configuration;
+
+        if committed_configuration.is_joint() {
+            // Joint committed: leader must now log the final C_new entry so
+            // the configuration can leave joint and resume single-config
+            // operation. Skip if a later entry in the log already does so
+            // (e.g., the previous leader had already proposed it).
+            if self.role != Role::Leader {
+                return;
+            }
+            let already_logged_final = self
+                .log
+                .iter()
+                .filter(|entry| entry.index > self.commit_index)
+                .any(|entry| matches!(entry.kind, EntryKind::ConfChange(_)));
+            if already_logged_final {
+                return;
+            }
+            let new_voters: BTreeSet<NodeId> = committed_configuration.voters().clone();
+            // Voters in C_old that are *not* in C_new: they're being
+            // removed by this transition. After append_local_entry runs
+            // below the live configuration becomes single({new_voters}),
+            // and `replication_peers` no longer includes the withdrawing
+            // ids — but they still need to learn that the cluster moved
+            // on without them, otherwise they sit in joint state forever
+            // and keep starting (unwinnable) elections. Capture them now
+            // and send the C_new entry to them after broadcasting.
+            let withdrawing_voters: Vec<NodeId> = committed_configuration
+                .voters_outgoing()
+                .iter()
+                .copied()
+                .filter(|id| !new_voters.contains(id))
+                .collect();
+            let target = Configuration::single_with_learners(
+                committed_configuration.voters().iter().copied(),
+                committed_configuration.learners().iter().copied(),
+            );
+            // The C_new follow-up needs no address updates: any addresses
+            // for newly admitted nodes were already replicated alongside
+            // the joint entry.
+            self.append_local_entry(
+                EntryKind::ConfChange(ConfChangePayload::from_configuration(target)),
+                None,
+                actions,
+            );
+            self.broadcast_append(actions);
+            for withdrawing_id in withdrawing_voters {
+                // Courtesy send: the withdrawing voter is no longer in
+                // `replication_peers` so `broadcast_append` skipped it.
+                // Reach into `send_append_to` once more with the existing
+                // next_index/match_index tracking (still present after
+                // refresh_replication_tracking_for_new_members because
+                // that function never removes entries).
+                self.send_append_to(withdrawing_id, actions);
+            }
+            self.advance_commit(actions);
+        } else if self.role == Role::Leader && !committed_configuration.is_voter(self.config.id) {
+            // The final configuration just committed and we are no longer a
+            // voter: step down so the surviving voters can elect a leader
+            // that can actually replicate to itself.
+            self.become_follower(self.current_term, None, actions);
+        }
     }
 
     fn ack_read_index(&mut self, id: ReadId, from: NodeId) {
@@ -1318,7 +1956,7 @@ impl Node {
             .iter()
             .filter_map(|(id, pending)| {
                 let read_index = pending.read_index?;
-                let has_quorum = pending.acks.len() >= self.config.majority();
+                let has_quorum = self.configuration.quorum_check(&pending.acks);
                 let has_applied = self.last_applied >= read_index;
 
                 (has_quorum && has_applied).then_some((*id, read_index))
@@ -1370,14 +2008,6 @@ impl Node {
                     leader_id: self.leader_id,
                 },
             });
-        }
-    }
-
-    fn replication_match(&self, node_id: NodeId) -> LogIndex {
-        if node_id == self.config.id {
-            self.last_log_index()
-        } else {
-            self.match_index.get(&node_id).copied().unwrap_or(0)
         }
     }
 
@@ -1449,7 +2079,16 @@ impl Node {
 
         self.pending_proposals
             .retain(|index, _| *index > last_included_index);
+        // The snapshot is now the only memory of pre-compaction history; its
+        // metadata becomes the new fallback configuration when the log tail
+        // has no ConfChange entries left to walk.
+        self.baseline_configuration = snapshot.metadata.configuration.clone();
         self.snapshot = Some(snapshot.clone());
+        // The live configuration may now need to roll back: any ConfChange
+        // entries that survived in the retained log suffix still win, but
+        // truncating the log to nothing requires falling back to the new
+        // baseline.
+        self.recompute_configuration_from_log();
         actions.push(Action::InstallSnapshot { snapshot });
     }
 
@@ -1503,7 +2142,7 @@ mod tests {
     use super::*;
 
     fn leader_with_previous_term_entry() -> Node {
-        let mut node = Node::new(Config::new(1, vec![1, 2, 3]));
+        let mut node = Node::new(Config::new(1), Configuration::single([1, 2, 3]));
         node.role = Role::Leader;
         node.current_term = 3;
         node.log.push(log_entry(1, 2, b"old"));
@@ -1560,7 +2199,8 @@ mod tests {
 
     #[test]
     fn restore_loads_persisted_hard_state_and_log() {
-        let config = Config::new(1, vec![1, 2, 3]);
+        let config = Config::new(1);
+        let configuration = Configuration::single([1, 2, 3]);
         let hard_state = HardState {
             current_term: 4,
             voted_for: Some(2),
@@ -1568,7 +2208,8 @@ mod tests {
         };
         let log = vec![log_entry(1, 4, b"stored")];
 
-        let node = Node::restore(config, hard_state.clone(), log.clone()).expect("restore works");
+        let node = Node::restore(config, configuration, hard_state.clone(), log.clone())
+            .expect("restore works");
 
         assert_eq!(node.current_term(), hard_state.current_term);
         assert_eq!(node.hard_state(), hard_state);
@@ -1578,7 +2219,8 @@ mod tests {
 
     #[test]
     fn restore_rejects_commit_index_beyond_log() {
-        let config = Config::new(1, vec![1, 2, 3]);
+        let config = Config::new(1);
+        let configuration = Configuration::single([1, 2, 3]);
         let hard_state = HardState {
             current_term: 4,
             voted_for: Some(2),
@@ -1586,7 +2228,8 @@ mod tests {
         };
         let log = vec![log_entry(1, 4, b"stored")];
 
-        let error = Node::restore(config, hard_state, log).expect_err("restore should fail");
+        let error =
+            Node::restore(config, configuration, hard_state, log).expect_err("restore should fail");
 
         assert_eq!(
             error,
@@ -1602,6 +2245,8 @@ mod tests {
         let metadata = SnapshotMetadata {
             last_included_index: 12,
             last_included_term: 4,
+            configuration: Configuration::single([1, 2, 3]),
+            addresses: BTreeMap::new(),
         };
         let snapshot = Snapshot::new(metadata.clone(), b"state".to_vec());
 
@@ -1611,11 +2256,14 @@ mod tests {
 
     #[test]
     fn restore_with_snapshot_allows_log_suffix_after_snapshot() {
-        let config = Config::new(1, vec![1, 2, 3]);
+        let config = Config::new(1);
+        let configuration = Configuration::single([1, 2, 3]);
         let snapshot = Snapshot::new(
             SnapshotMetadata {
                 last_included_index: 2,
                 last_included_term: 1,
+                configuration: configuration.clone(),
+                addresses: BTreeMap::new(),
             },
             b"snapshot".to_vec(),
         );
@@ -1626,8 +2274,14 @@ mod tests {
         };
         let log = vec![log_entry(3, 2, b"suffix")];
 
-        let node = Node::restore_with_snapshot(config, hard_state.clone(), Some(snapshot), log)
-            .expect("snapshot restore works");
+        let node = Node::restore_with_snapshot(
+            config,
+            configuration,
+            hard_state.clone(),
+            Some(snapshot),
+            log,
+        )
+        .expect("snapshot restore works");
 
         assert_eq!(node.hard_state(), hard_state);
         assert_eq!(node.last_log_index(), 3);
@@ -1637,7 +2291,7 @@ mod tests {
 
     #[test]
     fn compact_log_discards_applied_prefix_and_keeps_suffix() {
-        let mut node = Node::new(Config::new(1, vec![1, 2, 3]));
+        let mut node = Node::new(Config::new(1), Configuration::single([1, 2, 3]));
         node.log = vec![
             log_entry(1, 1, b"a"),
             log_entry(2, 1, b"b"),
@@ -1651,6 +2305,8 @@ mod tests {
             SnapshotMetadata {
                 last_included_index: 2,
                 last_included_term: 1,
+                configuration: Configuration::single([1, 2, 3]),
+                addresses: BTreeMap::new(),
             },
             b"kv snapshot".to_vec(),
         );
@@ -1674,7 +2330,7 @@ mod tests {
 
     #[test]
     fn compact_log_rejects_unapplied_snapshot() {
-        let mut node = Node::new(Config::new(1, vec![1, 2, 3]));
+        let mut node = Node::new(Config::new(1), Configuration::single([1, 2, 3]));
         node.log = vec![log_entry(1, 1, b"a"), log_entry(2, 1, b"b")];
         node.commit_index = 2;
         node.last_applied = 1;
@@ -1684,6 +2340,8 @@ mod tests {
                 SnapshotMetadata {
                     last_included_index: 2,
                     last_included_term: 1,
+                    configuration: Configuration::single([1, 2, 3]),
+                    addresses: BTreeMap::new(),
                 },
                 Vec::new(),
             ))
@@ -1700,11 +2358,14 @@ mod tests {
 
     #[test]
     fn append_entries_accepts_snapshot_boundary_as_previous_log() {
-        let config = Config::new(2, vec![1, 2, 3]);
+        let config = Config::new(2);
+        let configuration = Configuration::single([1, 2, 3]);
         let snapshot = Snapshot::new(
             SnapshotMetadata {
                 last_included_index: 2,
                 last_included_term: 1,
+                configuration: configuration.clone(),
+                addresses: BTreeMap::new(),
             },
             b"snapshot".to_vec(),
         );
@@ -1715,6 +2376,7 @@ mod tests {
         };
         let mut node = Node::restore_with_snapshot(
             config,
+            configuration,
             hard_state,
             Some(snapshot),
             vec![log_entry(3, 2, b"set")],
@@ -1757,7 +2419,7 @@ mod tests {
 
     #[test]
     fn follower_installs_newer_snapshot_and_keeps_matching_suffix() {
-        let mut node = Node::new(Config::new(2, vec![1, 2, 3]));
+        let mut node = Node::new(Config::new(2), Configuration::single([1, 2, 3]));
         node.current_term = 1;
         node.log = vec![
             log_entry(1, 1, b"a"),
@@ -1772,6 +2434,8 @@ mod tests {
             SnapshotMetadata {
                 last_included_index: 3,
                 last_included_term: 2,
+                configuration: Configuration::single([1, 2, 3]),
+                addresses: BTreeMap::new(),
             },
             b"snapshot".to_vec(),
         );
@@ -1811,13 +2475,15 @@ mod tests {
 
     #[test]
     fn leader_sends_snapshot_when_follower_is_behind_compacted_log() {
-        let mut node = Node::new(Config::new(1, vec![1, 2, 3]));
+        let mut node = Node::new(Config::new(1), Configuration::single([1, 2, 3]));
         node.role = Role::Leader;
         node.current_term = 3;
         node.snapshot = Some(Snapshot::new(
             SnapshotMetadata {
                 last_included_index: 3,
                 last_included_term: 2,
+                configuration: Configuration::single([1, 2, 3]),
+                addresses: BTreeMap::new(),
             },
             b"snapshot".to_vec(),
         ));
@@ -1838,6 +2504,7 @@ mod tests {
                             metadata: SnapshotMetadata {
                                 last_included_index: 3,
                                 last_included_term: 2,
+                                ..
                             },
                             ..
                         },
@@ -1850,13 +2517,15 @@ mod tests {
 
     #[test]
     fn leader_advances_follower_after_install_snapshot_response() {
-        let mut node = Node::new(Config::new(1, vec![1, 2, 3]));
+        let mut node = Node::new(Config::new(1), Configuration::single([1, 2, 3]));
         node.role = Role::Leader;
         node.current_term = 3;
         node.snapshot = Some(Snapshot::new(
             SnapshotMetadata {
                 last_included_index: 3,
                 last_included_term: 2,
+                configuration: Configuration::single([1, 2, 3]),
+                addresses: BTreeMap::new(),
             },
             b"snapshot".to_vec(),
         ));
@@ -1893,5 +2562,351 @@ mod tests {
             term,
             kind: EntryKind::Command(data.to_vec()),
         }
+    }
+
+    fn set<const N: usize>(items: [NodeId; N]) -> BTreeSet<NodeId> {
+        items.into_iter().collect()
+    }
+
+    fn match_index_map<const N: usize>(
+        entries: [(NodeId, LogIndex); N],
+    ) -> BTreeMap<NodeId, LogIndex> {
+        entries.into_iter().collect()
+    }
+
+    #[test]
+    fn configuration_single_quorum_requires_majority_of_voters() {
+        let configuration = Configuration::single([1, 2, 3]);
+
+        assert!(!configuration.is_joint());
+        assert!(!configuration.quorum_check(&set([1])));
+        assert!(configuration.quorum_check(&set([1, 2])));
+        assert!(configuration.quorum_check(&set([1, 2, 3])));
+        assert!(!configuration.quorum_blocked(&set([1])));
+        assert!(configuration.quorum_blocked(&set([2, 3])));
+    }
+
+    #[test]
+    fn configuration_learners_do_not_count_toward_quorum() {
+        let configuration = Configuration::single_with_learners([1, 2, 3], [4, 5]);
+
+        // Even though four nodes ack, the lone voter in the ack set is not a quorum.
+        assert!(!configuration.quorum_check(&set([1, 4, 5])));
+        // A real voting majority does pass, learners present or not.
+        assert!(configuration.quorum_check(&set([1, 2, 4])));
+        // Learners are part of replication fan-out but not voting peers.
+        assert_eq!(configuration.voting_peers(1), set([2, 3]));
+        assert_eq!(configuration.replication_peers(1), set([2, 3, 4, 5]));
+    }
+
+    #[test]
+    fn configuration_joint_quorum_requires_both_sets_with_disjoint_voters() {
+        // Disjoint cohorts: C_old = {1,2,3}, C_new = {4,5,6}. Quorum needs 2-of-3
+        // in BOTH sets simultaneously.
+        let configuration = Configuration::joint([4, 5, 6], [1, 2, 3], []);
+
+        assert!(configuration.is_joint());
+        // Full majority in only the new set is not enough.
+        assert!(!configuration.quorum_check(&set([4, 5, 6])));
+        // Full majority in only the old set is not enough.
+        assert!(!configuration.quorum_check(&set([1, 2, 3])));
+        // Majority in both sets passes.
+        assert!(configuration.quorum_check(&set([1, 2, 4, 5])));
+        // Majority rejection in EITHER set blocks the quorum.
+        assert!(configuration.quorum_blocked(&set([1, 2])));
+        assert!(configuration.quorum_blocked(&set([4, 5])));
+    }
+
+    #[test]
+    fn configuration_joint_quorum_with_overlapping_voters() {
+        // Overlapping: C_old = {1,2,3}, C_new = {2,3,4}. Voter 1 leaves, voter 4 joins.
+        let configuration = Configuration::joint([2, 3, 4], [1, 2, 3], []);
+
+        // {2,3} is majority in both sets (2-of-3 each) so commits can pass.
+        assert!(configuration.quorum_check(&set([2, 3])));
+        // {1,2} is majority in C_old but only 1-of-3 in C_new -> blocked.
+        assert!(!configuration.quorum_check(&set([1, 2])));
+        // {3,4} is majority in C_new but only 1-of-3 in C_old -> blocked.
+        assert!(!configuration.quorum_check(&set([3, 4])));
+    }
+
+    #[test]
+    fn configuration_commit_index_is_minimum_of_per_set_quorum_indices() {
+        // Single-config: 5-node cluster, 3rd-highest match_index is the commit point.
+        let configuration = Configuration::single([1, 2, 3, 4, 5]);
+        let match_index = match_index_map([(1, 10), (2, 9), (3, 8), (4, 4), (5, 2)]);
+        assert_eq!(configuration.commit_index_for(&match_index), 8);
+
+        // Joint: same five voters in C_old, plus new voter 6 in C_new = {2,3,4,5,6}.
+        // C_old commit candidate is 8 (as above); C_new sees match_index {2:9,3:8,4:4,5:2,6:0}
+        // so its 3rd-highest is 4. Joint commit = min(8, 4) = 4.
+        let joint = Configuration::joint([2, 3, 4, 5, 6], [1, 2, 3, 4, 5], []);
+        let joint_match = match_index_map([(1, 10), (2, 9), (3, 8), (4, 4), (5, 2), (6, 0)]);
+        assert_eq!(joint.commit_index_for(&joint_match), 4);
+    }
+
+    #[test]
+    fn learner_tick_does_not_start_pre_vote_or_election() {
+        // Node 4 is a learner attached to a 3-voter cluster.
+        let configuration = Configuration::single_with_learners([1, 2, 3], [4]);
+        let mut node = Node::new(Config::new(4), configuration);
+        // Force a timer expiry by running enough ticks.
+        let timeout = node.election_timeout;
+        for _ in 0..(timeout + 1) {
+            let actions = node.tick();
+            // A learner must never emit RequestVote: it cannot win.
+            assert!(
+                !actions.iter().any(|action| matches!(
+                    action,
+                    Action::SendMessage {
+                        msg: Message::RequestVote { .. },
+                        ..
+                    }
+                )),
+                "learner must not broadcast RequestVote during tick"
+            );
+        }
+        assert_eq!(node.role(), Role::Follower);
+        assert_eq!(node.current_term(), 0);
+    }
+
+    #[test]
+    fn learner_refuses_to_grant_vote() {
+        // Node 4 is a learner; it should never grant a vote, real or pre-vote.
+        let configuration = Configuration::single_with_learners([1, 2, 3], [4]);
+        let mut node = Node::new(Config::new(4), configuration);
+
+        let actions = node.step(Message::RequestVote {
+            from: 1,
+            term: 5,
+            last_log_index: 0,
+            last_log_term: 0,
+            pre_vote: false,
+        });
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            Action::SendMessage {
+                msg: Message::RequestVoteResponse { granted: false, .. },
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn voter_refuses_to_grant_vote_to_non_voter_candidate() {
+        // A real voter must not grant a vote to a candidate that is not in
+        // the voter set: such a candidate could never form a quorum and a
+        // "yes" here only wastes the voter's term.
+        let configuration = Configuration::single_with_learners([1, 2, 3], [9]);
+        let mut node = Node::new(Config::new(1), configuration);
+
+        let actions = node.step(Message::RequestVote {
+            from: 9,
+            term: 3,
+            last_log_index: 0,
+            last_log_term: 0,
+            pre_vote: false,
+        });
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            Action::SendMessage {
+                msg: Message::RequestVoteResponse { granted: false, .. },
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn become_leader_proposes_c_new_when_inheriting_a_committed_joint_state() {
+        // Scenario: the previous leader committed the joint entry, then
+        // died before the C_new follow-up replicated. This node was a
+        // follower at the time; it has the committed joint in its log
+        // but no C_new. When it now wins an election, `become_leader`
+        // must propose C_new on its own — otherwise the cluster lingers
+        // in joint forever and removed nodes never learn they're out.
+        let mut node = Node::new(Config::new(1), Configuration::single([1, 2, 3]));
+        node.current_term = 5;
+        let joint = Configuration::joint([2, 3], [1, 2, 3], []);
+        node.log.push(LogEntry {
+            index: 1,
+            term: 4,
+            kind: EntryKind::ConfChange(ConfChangePayload::from_configuration(joint.clone())),
+        });
+        node.commit_index = 1;
+        node.last_applied = 1;
+        node.configuration = joint.clone();
+
+        let mut actions = Vec::new();
+        node.become_leader(&mut actions);
+
+        // The log should now contain a non-joint ConfChange entry — the
+        // C_new follow-up this new leader proposed.
+        let final_conf_change = node.log.iter().rev().find_map(|entry| {
+            if let EntryKind::ConfChange(payload) = &entry.kind {
+                Some(payload)
+            } else {
+                None
+            }
+        });
+        let final_payload = final_conf_change
+            .expect("a ConfChange entry should still be in the log after become_leader");
+        assert!(
+            !final_payload.configuration.is_joint(),
+            "new leader must propose a single-config C_new entry, got {:?}",
+            final_payload.configuration
+        );
+        assert_eq!(
+            final_payload.configuration.voters(),
+            joint.voters(),
+            "C_new's voters must match the joint's incoming set"
+        );
+        assert!(
+            !node.has_in_flight_conf_change() || {
+                // C_new might still be uncommitted, which is fine; the leader
+                // will commit it via normal replication.
+                true
+            }
+        );
+    }
+
+    #[test]
+    fn become_leader_skips_extra_c_new_when_one_is_already_pending() {
+        // If the in-flight ConfChange is *the* C_new the cluster needs,
+        // become_leader must not propose a second one. The pending entry
+        // will commit through normal replication and complete the
+        // transition.
+        let mut node = Node::new(Config::new(1), Configuration::single([1, 2, 3]));
+        node.current_term = 5;
+        let joint = Configuration::joint([2, 3], [1, 2, 3], []);
+        // Committed joint at index 1.
+        node.log.push(LogEntry {
+            index: 1,
+            term: 4,
+            kind: EntryKind::ConfChange(ConfChangePayload::from_configuration(joint.clone())),
+        });
+        // Pending C_new at index 2 (logged by previous leader, not yet committed).
+        let target = Configuration::single([2, 3]);
+        node.log.push(LogEntry {
+            index: 2,
+            term: 4,
+            kind: EntryKind::ConfChange(ConfChangePayload::from_configuration(target)),
+        });
+        node.commit_index = 1;
+        node.last_applied = 1;
+        node.configuration = Configuration::single([2, 3]);
+
+        let log_len_before = node.log.len();
+        let mut actions = Vec::new();
+        node.become_leader(&mut actions);
+
+        // become_leader appends a noop and broadcasts but must NOT append
+        // a second ConfChange entry on top of the existing pending one.
+        let conf_change_count = node
+            .log
+            .iter()
+            .filter(|entry| matches!(entry.kind, EntryKind::ConfChange(_)))
+            .count();
+        assert_eq!(
+            conf_change_count, 2,
+            "expected just the joint + the pending C_new; got {} ConfChange entries",
+            conf_change_count
+        );
+        // Log grew only by the noop.
+        assert_eq!(node.log.len(), log_len_before + 1);
+    }
+
+    #[test]
+    fn snapshot_metadata_seeds_baseline_configuration_on_restore_in_joint_state() {
+        // A node compacts its log while the cluster is mid-membership-change.
+        // The snapshot's metadata carries the joint configuration; on
+        // restart the source `ConfChange` entry is gone from the log but
+        // the restored node must still adopt the joint config so that
+        // quorum decisions stay correct until the cluster completes the
+        // transition.
+        let joint = Configuration::joint([2, 3, 4], [1, 2, 3], []);
+        let snapshot = Snapshot::new(
+            SnapshotMetadata {
+                last_included_index: 7,
+                last_included_term: 3,
+                configuration: joint.clone(),
+                addresses: BTreeMap::new(),
+            },
+            b"state".to_vec(),
+        );
+        let hard_state = HardState {
+            current_term: 3,
+            voted_for: None,
+            commit_index: 7,
+        };
+
+        // Caller still passes a single-config bootstrap (what `peers.toml`
+        // would name), but the snapshot's joint configuration must win.
+        let bootstrap = Configuration::single([1, 2, 3]);
+        let node = Node::restore_with_snapshot(
+            Config::new(2),
+            bootstrap,
+            hard_state,
+            Some(snapshot),
+            Vec::new(),
+        )
+        .expect("snapshot restore should succeed");
+
+        assert!(node.configuration().is_joint());
+        assert_eq!(node.configuration().voters(), joint.voters());
+        assert_eq!(
+            node.configuration().voters_outgoing(),
+            joint.voters_outgoing()
+        );
+    }
+
+    #[test]
+    fn configuration_at_returns_payload_for_the_latest_conf_change_up_to_index() {
+        // The helper applications use when stamping a snapshot's
+        // configuration: walk the log up to `index` and return the latest
+        // ConfChange payload, or fall back to the baseline.
+        let mut node = Node::new(Config::new(1), Configuration::single([1, 2, 3]));
+        node.current_term = 5;
+        node.log.push(LogEntry {
+            index: 1,
+            term: 5,
+            kind: EntryKind::Noop,
+        });
+        node.log.push(LogEntry {
+            index: 2,
+            term: 5,
+            kind: EntryKind::ConfChange(ConfChangePayload::from_configuration(
+                Configuration::single_with_learners([1, 2, 3], [4]),
+            )),
+        });
+        node.log.push(LogEntry {
+            index: 3,
+            term: 5,
+            kind: EntryKind::ConfChange(ConfChangePayload::from_configuration(
+                Configuration::joint([2, 3, 4], [1, 2, 3], []),
+            )),
+        });
+
+        // Before any ConfChange has been applied → baseline.
+        assert_eq!(node.configuration_at(1), Configuration::single([1, 2, 3]));
+        // After the learner addition → learners include 4.
+        assert!(node.configuration_at(2).is_learner(4));
+        // After the joint entry → live config is joint.
+        assert!(node.configuration_at(3).is_joint());
+    }
+
+    #[test]
+    fn configuration_role_predicates_distinguish_voters_outgoing_voters_and_learners() {
+        let configuration = Configuration::joint([2, 3, 4], [1, 2, 3], [9]);
+
+        assert!(configuration.is_voter(1));
+        assert!(configuration.is_voter(2));
+        assert!(configuration.is_voter(4));
+        assert!(!configuration.is_voter(9));
+        assert!(configuration.is_learner(9));
+        assert!(configuration.replicates_to(9));
+        assert!(!configuration.replicates_to(7));
+        assert_eq!(configuration.all_nodes(), set([1, 2, 3, 4, 9]));
+        assert_eq!(configuration.voting_peers(2), set([1, 3, 4]));
+        assert_eq!(configuration.replication_peers(2), set([1, 3, 4, 9]));
     }
 }

@@ -4,10 +4,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
-use raft_core::NodeId;
+use raft_core::{ConfChangeSpec, NodeId};
 use raft_transport::{
-    load_peers_toml, ClientKvCommand, ClientKvCommandOutcome, ClientKvOp, ClientReadIndexGet,
-    ClientReadIndexOutcome, ClusterConfigError, GrpcKvClient, PeerAddress, StaticClusterConfig,
+    load_peers_toml, ClientConfChangeOutcome, ClientConfChangeProposal, ClientKvCommand,
+    ClientKvCommandOutcome, ClientKvOp, ClientReadIndexGet, ClientReadIndexOutcome,
+    ClusterConfigError, GrpcKvClient, PeerAddress, StaticClusterConfig,
 };
 
 const DEFAULT_MAX_ATTEMPTS: usize = 12;
@@ -17,11 +18,17 @@ const USAGE: &str = "\
 Usage:
   raftkvctl --peers <peers.toml path> [--client-id <id>] [--max-attempts <n>] <command> [args...]
 
-Commands:
+KV Commands:
   get <key>                      Read the value of <key> via ReadIndex (linearizable).
   put <key> <value>              Write <value> at <key>; prints the previous value if any.
   delete <key>                   Remove <key>; prints the previous value if any.
   cas <key> <expected> <value>   Set <key>=<value> only if the current value is <expected>.
+
+Membership Commands:
+  conf list                      Print the cluster's current voter/learner sets.
+  conf add-learner <id> <uri>    Admit a new non-voting learner at <uri>.
+  conf promote <id>              Promote an existing learner to a voting member.
+  conf remove <id>               Remove a voter or learner from the cluster.
 
 By default each invocation uses a fresh client id derived from the current
 time and process id, so retries within a single invocation are deduplicated
@@ -45,6 +52,17 @@ enum CliCommand {
         key: String,
         expected: Vec<u8>,
         value: Vec<u8>,
+    },
+    ConfList,
+    ConfAddLearner {
+        id: NodeId,
+        address: String,
+    },
+    ConfPromote {
+        id: NodeId,
+    },
+    ConfRemove {
+        id: NodeId,
     },
 }
 
@@ -188,9 +206,151 @@ async fn run_client_command() -> Result<(), ClientCliError> {
             .await?;
             print_command_outcome("cas", &key, outcome)?;
         }
+        CliCommand::ConfList => {
+            let snapshot =
+                get_configuration_with_retry(&cluster_config, parsed_args.max_attempts).await?;
+            print_configuration_snapshot(&snapshot);
+        }
+        CliCommand::ConfAddLearner { id, address } => {
+            let spec = ConfChangeSpec::AddLearner { id, address };
+            let outcome =
+                propose_conf_change_with_retry(&cluster_config, spec, parsed_args.max_attempts)
+                    .await?;
+            print_conf_change_outcome("add-learner", outcome)?;
+        }
+        CliCommand::ConfPromote { id } => {
+            let spec = ConfChangeSpec::Promote { id };
+            let outcome =
+                propose_conf_change_with_retry(&cluster_config, spec, parsed_args.max_attempts)
+                    .await?;
+            print_conf_change_outcome("promote", outcome)?;
+        }
+        CliCommand::ConfRemove { id } => {
+            let spec = ConfChangeSpec::Remove { id };
+            let outcome =
+                propose_conf_change_with_retry(&cluster_config, spec, parsed_args.max_attempts)
+                    .await?;
+            print_conf_change_outcome("remove", outcome)?;
+        }
     }
 
     Ok(())
+}
+
+async fn propose_conf_change_with_retry(
+    cluster_config: &StaticClusterConfig,
+    spec: ConfChangeSpec,
+    max_attempts: usize,
+) -> Result<ClientConfChangeOutcome, ClientCliError> {
+    let proposal = ClientConfChangeProposal { spec };
+    let mut target_peer_index: usize = 0;
+    let mut last_status_text = String::from("no attempt made");
+
+    for _attempt in 0..max_attempts {
+        let target_peer = &cluster_config.peers[target_peer_index];
+        let mut client = match GrpcKvClient::connect(target_peer.uri.clone()).await {
+            Ok(connected_client) => connected_client,
+            Err(error) => {
+                last_status_text = format!(
+                    "connect to {} ({}) failed: {error}",
+                    target_peer.node_id, target_peer.uri
+                );
+                target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
+                tokio::time::sleep(RETRY_DELAY).await;
+                continue;
+            }
+        };
+        match client.send_propose_conf_change(proposal.clone()).await {
+            Ok(ClientConfChangeOutcome::NotLeader { leader_id }) => {
+                target_peer_index =
+                    follow_leader_hint(&cluster_config.peers, leader_id, target_peer_index);
+                last_status_text = format!("peer reported NotLeader (hint={leader_id:?})");
+                tokio::time::sleep(RETRY_DELAY).await;
+            }
+            Ok(outcome) => return Ok(outcome),
+            Err(error) => {
+                last_status_text = format!("peer {} returned error: {error}", target_peer.node_id);
+                target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
+                tokio::time::sleep(RETRY_DELAY).await;
+            }
+        }
+    }
+
+    Err(ClientCliError::Exhausted {
+        attempts: max_attempts,
+        last_status: last_status_text,
+    })
+}
+
+async fn get_configuration_with_retry(
+    cluster_config: &StaticClusterConfig,
+    max_attempts: usize,
+) -> Result<raft_transport::ClusterConfigurationSnapshot, ClientCliError> {
+    let mut target_peer_index: usize = 0;
+    let mut last_status_text = String::from("no attempt made");
+
+    for _attempt in 0..max_attempts {
+        let target_peer = &cluster_config.peers[target_peer_index];
+        let mut client = match GrpcKvClient::connect(target_peer.uri.clone()).await {
+            Ok(connected_client) => connected_client,
+            Err(error) => {
+                last_status_text = format!(
+                    "connect to {} ({}) failed: {error}",
+                    target_peer.node_id, target_peer.uri
+                );
+                target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
+                tokio::time::sleep(RETRY_DELAY).await;
+                continue;
+            }
+        };
+        match client.get_configuration().await {
+            Ok(snapshot) => return Ok(snapshot),
+            Err(error) => {
+                last_status_text = format!("peer {} returned error: {error}", target_peer.node_id);
+                target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
+                tokio::time::sleep(RETRY_DELAY).await;
+            }
+        }
+    }
+
+    Err(ClientCliError::Exhausted {
+        attempts: max_attempts,
+        last_status: last_status_text,
+    })
+}
+
+fn print_conf_change_outcome(
+    command_name: &str,
+    outcome: ClientConfChangeOutcome,
+) -> Result<(), ClientCliError> {
+    match outcome {
+        ClientConfChangeOutcome::Committed { log_index } => {
+            println!("ok (conf {command_name}): committed at log index {log_index}");
+            Ok(())
+        }
+        ClientConfChangeOutcome::NotLeader { leader_id } => Err(ClientCliError::Exhausted {
+            attempts: 1,
+            last_status: format!("server reported NotLeader (hint={leader_id:?})"),
+        }),
+        ClientConfChangeOutcome::Rejected { reason } => Err(ClientCliError::Exhausted {
+            attempts: 1,
+            last_status: format!("conf change rejected: {reason:?}"),
+        }),
+    }
+}
+
+fn print_configuration_snapshot(snapshot: &raft_transport::ClusterConfigurationSnapshot) {
+    let joint = !snapshot.voters_outgoing.is_empty();
+    println!("phase: {}", if joint { "joint" } else { "single" });
+    println!("voters: {:?}", snapshot.voters);
+    if joint {
+        println!("voters_outgoing: {:?}", snapshot.voters_outgoing);
+    }
+    println!("learners: {:?}", snapshot.learners);
+    println!("addresses:");
+    for (id, uri) in &snapshot.addresses {
+        println!("  {id} -> {uri}");
+    }
 }
 
 async fn submit_command_with_retry(
@@ -481,8 +641,59 @@ fn parse_command(positional_arguments: &[String]) -> Result<CliCommand, ClientCl
                 value: command_args[2].as_bytes().to_vec(),
             })
         }
+        "conf" => parse_conf_subcommand(command_args),
         unknown => Err(ClientCliError::Usage(format!(
             "unknown command `{unknown}`"
+        ))),
+    }
+}
+
+fn parse_conf_subcommand(args: &[String]) -> Result<CliCommand, ClientCliError> {
+    let (sub_name, sub_args) = args.split_first().ok_or_else(|| {
+        ClientCliError::Usage(
+            "missing conf subcommand (list / add-learner / promote / remove)".to_owned(),
+        )
+    })?;
+    match sub_name.as_str() {
+        "list" => {
+            expect_argument_count("conf list", sub_args, 0)?;
+            Ok(CliCommand::ConfList)
+        }
+        "add-learner" => {
+            expect_argument_count("conf add-learner", sub_args, 2)?;
+            let id: NodeId = sub_args[0].parse().map_err(|_| {
+                ClientCliError::Usage(format!(
+                    "expected an unsigned integer node id, got `{}`",
+                    sub_args[0]
+                ))
+            })?;
+            Ok(CliCommand::ConfAddLearner {
+                id,
+                address: sub_args[1].clone(),
+            })
+        }
+        "promote" => {
+            expect_argument_count("conf promote", sub_args, 1)?;
+            let id: NodeId = sub_args[0].parse().map_err(|_| {
+                ClientCliError::Usage(format!(
+                    "expected an unsigned integer node id, got `{}`",
+                    sub_args[0]
+                ))
+            })?;
+            Ok(CliCommand::ConfPromote { id })
+        }
+        "remove" => {
+            expect_argument_count("conf remove", sub_args, 1)?;
+            let id: NodeId = sub_args[0].parse().map_err(|_| {
+                ClientCliError::Usage(format!(
+                    "expected an unsigned integer node id, got `{}`",
+                    sub_args[0]
+                ))
+            })?;
+            Ok(CliCommand::ConfRemove { id })
+        }
+        unknown => Err(ClientCliError::Usage(format!(
+            "unknown conf subcommand `{unknown}`"
         ))),
     }
 }

@@ -72,6 +72,9 @@ fn print_result(proposal_id: u64, result: Option<ProposalResult>) {
         Some(ProposalResult::NotLeader { leader_id }) => {
             println!("proposal {proposal_id} rejected; leader hint: {leader_id:?}");
         }
+        Some(ProposalResult::ConfChangeRejected { reason }) => {
+            println!("proposal {proposal_id} conf-change rejected: {reason:?}");
+        }
         None => {
             println!("proposal {proposal_id} did not commit");
         }

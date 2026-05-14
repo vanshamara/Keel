@@ -8,7 +8,7 @@ The goal is not to hide the hard parts. The goal is to make them easy to
 inspect: elections, log replication, durable recovery, linearizable reads,
 snapshots, real gRPC traffic, and a checker that can reject bad histories.
 
-Static cluster membership is the v1 scope.
+It also supports Raft membership changes with learners and joint consensus.
 
 ## What Is Built
 
@@ -18,8 +18,8 @@ Static cluster membership is the v1 scope.
   `CAS`, client deduplication, snapshots, and recovery.
 - `raft-storage`: CRC32-framed WAL, redb hard state, atomic snapshot blobs, and
   restart replay.
-- `raft-transport`: tonic gRPC peer and client services, static `peers.toml`,
-  and chaos policies for tests.
+- `raft-transport`: tonic gRPC peer and client services, `peers.toml`
+  bootstrap, config-change RPCs, and chaos policies for tests.
 - `raft-testutil`: deterministic in-process simulator with partitions, drops,
   reordering, and replayable seeds.
 - `linchecker`: brute-force checker plus Wing-Gong with P-compositionality for
@@ -87,6 +87,7 @@ notifies clients in the order returned by the core.
 - Log matching with prev-log checks and conflict-term backtracking.
 - Figure 8 current-term commit rule tested directly.
 - ReadIndex reads that refuse stale values from an old partitioned leader.
+- Joint-consensus membership changes with learners.
 - Persist-before-ack ordering in the server driver.
 - Snapshot catch-up for lagging followers.
 - Dedup state stored in snapshots so retries stay safe after restart.
@@ -100,6 +101,7 @@ cargo run --release -p raft-kv --example kv_leader_change
 cargo run --release -p raft-kv --example stale_read_refusal
 cargo run --release -p raft-kv --example snapshot_catchup
 bash docker/run_container_failure_quorum.sh
+bash docker/run_membership_demo.sh
 ```
 
 See [docs/DEMO.md](docs/DEMO.md) for the short recording script.
@@ -124,15 +126,14 @@ read-only workload is the cleanest signal for ReadIndex cost.
 
 ## Out Of Scope
 
-- Membership changes.
 - Multi-Raft and sharding.
 - Lease reads.
 - Multi-key transactions.
 - Watches, scans, and prefix APIs.
 - Production tuning against etcd.
 
-These are real projects by themselves. Keel keeps v1 focused on one correct
-Raft group.
+These are real projects by themselves. Keel keeps the first release focused on
+one understandable Raft group.
 
 ## Repository Layout
 

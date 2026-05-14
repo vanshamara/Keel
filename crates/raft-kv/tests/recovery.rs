@@ -1,5 +1,6 @@
 use raft_core::{
-    Action, Config, LogIndex, Message, Node, ProposalResult, Snapshot, SnapshotMetadata, Term,
+    Action, Config, Configuration, LogIndex, Message, Node, ProposalResult, Snapshot,
+    SnapshotMetadata, Term,
 };
 use raft_kv::{decode_command, encode_command, KvCommand, KvOp, KvResult, KvStateMachine};
 use raft_storage::raft::RaftStorage;
@@ -10,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn restart_replays_committed_log_and_rebuilds_dedup_table() {
     let path = test_path("kv_restart_dedup");
     let mut storage = RaftStorage::open(&path).expect("storage should open");
-    let mut node = Node::new(single_node_config());
+    let mut node = Node::new(single_node_config(), single_node_configuration());
 
     let election_actions = node.tick();
     storage
@@ -67,8 +68,9 @@ fn restart_replays_committed_log_and_rebuilds_dedup_table() {
 fn restarted_node_accepts_new_writes_after_recovering_kv_state() {
     let path = test_path("kv_restart_new_writes");
     let config = single_node_config();
+    let configuration = single_node_configuration();
     let mut storage = RaftStorage::open(&path).expect("storage should open");
-    let mut node = Node::new(config.clone());
+    let mut node = Node::new(config.clone(), configuration.clone());
     let mut state_machine = KvStateMachine::new();
 
     let election_actions = node.tick();
@@ -100,6 +102,7 @@ fn restarted_node_accepts_new_writes_after_recovering_kv_state() {
     let mut reopened = RaftStorage::open(&path).expect("storage should reopen");
     let mut restored_node = Node::restore(
         config,
+        configuration,
         reopened.recovered().hard_state.clone(),
         reopened.recovered().log.clone(),
     )
@@ -172,9 +175,10 @@ fn restart_recovers_kv_from_snapshot_and_committed_log_suffix() {
     let wal_path = test_path("kv_snapshot_restart");
     let snapshot_directory = test_directory("kv_snapshot_restart");
     let config = single_node_config();
+    let configuration = single_node_configuration();
     let mut storage = RaftStorage::open_with_snapshot_dir(&wal_path, &snapshot_directory)
         .expect("storage should open");
-    let mut node = Node::new(config.clone());
+    let mut node = Node::new(config.clone(), configuration.clone());
     let mut state_machine = KvStateMachine::new();
 
     let election_actions = node.tick();
@@ -218,6 +222,8 @@ fn restart_recovers_kv_from_snapshot_and_committed_log_suffix() {
         SnapshotMetadata {
             last_included_index: snapshot_index,
             last_included_term: term_for_index(&node, snapshot_index),
+            configuration: node.configuration_at(snapshot_index),
+            addresses: std::collections::BTreeMap::new(),
         },
         state_machine.snapshot(),
     );
@@ -256,6 +262,7 @@ fn restart_recovers_kv_from_snapshot_and_committed_log_suffix() {
 
     let mut restored_node = Node::restore_with_snapshot(
         config,
+        configuration,
         recovered.hard_state.clone(),
         recovered.snapshot.clone(),
         recovered.log.clone(),
@@ -312,12 +319,16 @@ fn restart_recovers_kv_from_snapshot_and_committed_log_suffix() {
 }
 
 fn single_node_config() -> Config {
-    let mut config = Config::new(1, vec![1]);
+    let mut config = Config::new(1);
 
     config.election_timeout_ticks = 1;
     config.election_timeout_jitter_ticks = 1;
 
     config
+}
+
+fn single_node_configuration() -> Configuration {
+    Configuration::single([1])
 }
 
 fn put_command(client_id: u64, sequence: u64, value: &[u8]) -> KvCommand {
