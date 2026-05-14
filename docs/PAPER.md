@@ -80,6 +80,14 @@ observe an effect that the local node has not made durable.
 | Learners do not vote | joint-consensus tests |
 | Removed voters leave joint state | membership-change tests |
 
+## Checker Output
+
+The checker can render bad histories as SVG. This example shows a stale read:
+client 1 writes `counter=1`, then client 2 reads `None` after that write has
+completed.
+
+![Linearizability failure timeline](assets/linearizability_failure.svg)
+
 ## ReadIndex And Stale Leaders
 
 ```mermaid
@@ -120,7 +128,7 @@ Learners receive logs but do not vote. Promotion and removal use joint
 consensus. Removing the final voter is rejected because an empty voter set can
 never form quorum.
 
-## Fault-Injection Results
+## Results Summary
 
 Latest local gate:
 
@@ -132,18 +140,17 @@ bash docker/run_container_failure_quorum.sh
 bash docker/run_membership_demo.sh
 ```
 
-| Fault or Scenario | Coverage | Result |
-| --- | ---: | --- |
-| Seeded 5-node elections with reordered delivery | 25 seeds | 25 passed |
-| Seeded 5-node agreement with drops and reordering | 10 seeds, 200 writes | 10 passed |
-| Queued link-message drops | 1 targeted test | passed |
-| Majority partition, heal, new leader | simulator tests | passed |
-| Crash and restart replay | 3 recovery tests | passed |
-| Snapshot catch-up for lagging follower | 2 tests | passed |
-| ReadIndex old-leader refusal | 3 tests | passed |
-| Joint consensus and learners | 11 tests | passed |
-| Real 5-node Docker quorum loss | 5 to 3 works, 2 fails | passed |
-| Real Docker membership change | remove voter 5 | passed |
+| Workload | Fault Type | Seeds or Events | Invariant Checked | Result |
+| --- | --- | ---: | --- | --- |
+| 5-node election | reordered delivery | 25 seeds | one leader per term, terms never go back | passed |
+| 5-node agreement | drops and reordering | 10 seeds, 200 writes | committed logs converge, log matching holds | passed |
+| link recovery | queued message drops | 1 targeted test | later agreement still commits | passed |
+| partition recovery | majority and minority split | targeted tests | new leader wins, old leader steps down | passed |
+| restart replay | process restart from WAL | 3 tests | committed data and dedup state survive | passed |
+| snapshot catch-up | lagging follower | 2 tests | state and dedup converge after compaction | passed |
+| stale-read refusal | old leader partition | 3 tests | old leader cannot serve without quorum | passed |
+| membership changes | learners, promotion, removal | 11 tests and Docker demo | joint quorum rules and config convergence | passed |
+| Docker quorum demo | stop nodes in a 5-node cluster | 5 to 4 to 3 works, 2 fails | availability follows majority | passed |
 
 The randomized gate is intentionally small enough for regular CI. A longer
 100-seed soak is good future work before treating the system as production

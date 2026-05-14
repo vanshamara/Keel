@@ -10,6 +10,11 @@ changes, and history checking.
 
 For a short paper-style overview, see [docs/PAPER.md](docs/PAPER.md).
 
+What is original here is not Raft itself. It is the shape of the project:
+a pure core that only returns actions, a simulator that makes faults repeatable,
+a checker tied to real KV histories, and demos that show the system failing in
+the right way.
+
 ## What Is Inside
 
 - `raft-core`: pure synchronous Raft state machine. No async, no file I/O, no
@@ -63,6 +68,14 @@ Stop the cluster:
 ```sh
 docker compose -f docker/docker-compose.yml down --volumes --remove-orphans
 ```
+
+## Review In 10 Minutes
+
+1. Read [docs/PAPER.md](docs/PAPER.md) for the correctness map and diagrams.
+2. Run `cargo test --workspace`.
+3. Run `cargo run --release -p raft-kv --example stale_read_refusal`.
+4. Run `bash docker/run_container_failure_quorum.sh` if Docker is available.
+5. Inspect `crates/raft-core/src/lib.rs` and `crates/linchecker/src`.
 
 ## Architecture
 
@@ -124,8 +137,6 @@ cargo run --release -p raft-kv --example snapshot_catchup
 bash docker/run_container_failure_quorum.sh
 bash docker/run_membership_demo.sh
 ```
-
-See [docs/DEMO.md](docs/DEMO.md) for a short recording path.
 
 ## Benchmarks
 

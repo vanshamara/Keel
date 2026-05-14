@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="226" viewBox="0 0 1000 226">
+<rect width="100%" height="100%" fill="#ffffff"/>
+<style>text{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}.title{font-size:18px;font-weight:700}.axis{stroke:#9ca3af;stroke-width:1}.op{stroke-width:8;stroke-linecap:round}.returned{stroke:#2563eb}.crashed{stroke:#f97316;stroke-dasharray:6 5}.notlinearizable{fill:#dc2626}.linearizable{fill:#15803d}.label{fill:#111827}.muted{fill:#6b7280}</style>
+<text class="title label" x="24" y="32">Linearizability check</text>
+<text class="notlinearizable" x="24" y="54">not linearizable</text>
+<line class="axis" x1="160" y1="74" x2="968" y2="74"/>
+<text class="muted" x="160" y="68">t=1</text>
+<text class="muted" x="968" y="68" text-anchor="end">t=4</text>
+<text class="label" x="24" y="136">client 1</text>
+<line class="axis" x1="160" y1="132" x2="968" y2="132" opacity="0.25"/>
+<text class="label" x="24" y="194">client 2</text>
+<line class="axis" x1="160" y1="190" x2="968" y2="190" opacity="0.25"/>
+<line class="op returned" x1="160" y1="132" x2="429" y2="132"/>
+<circle cx="160" cy="132" r="4" fill="#111827"/>
+<circle cx="429" cy="132" r="4" fill="#2563eb"/>
+<text class="label" x="160" y="118">op 1 Put { key: &quot;counter&quot;, value: [49] } -&gt; PreviousValue { previous: None }</text>
+<line class="op returned" x1="698" y1="190" x2="968" y2="190"/>
+<circle cx="698" cy="190" r="4" fill="#111827"/>
+<circle cx="968" cy="190" r="4" fill="#2563eb"/>
+<text class="label" x="698" y="176">op 2 Get { key: &quot;counter&quot; } -&gt; Value { value: None }</text>
+</svg>

@@ -22,6 +22,7 @@ history-*.json
 *.svg
 *.profraw
 flamegraph.svg
+!docs/assets/*.svg
 criterion/
 
 # Local scratch data
