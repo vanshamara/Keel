@@ -106,16 +106,17 @@ See [docs/DEMO.md](docs/DEMO.md) for the short recording script.
 
 ## Benchmarks
 
-Current local numbers live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). They are local
-Docker Desktop baselines, not production claims.
+Current local numbers and the etcd comparison live in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md). They are local Docker Desktop
+baselines, not production claims.
 
 Recent mixed workload result:
 
 - 1,000 operations
 - 8 clients
 - 50 percent reads, 50 percent writes
-- 68.07 ops/sec
-- p99 latency: 200.620 ms
+- 67.87 ops/sec
+- p99 latency: 231.809 ms
 
 The project is honest about the slow parts. Writes wait for Raft and durable
 storage. Mixed workloads make reads and writes share the same driver path. The

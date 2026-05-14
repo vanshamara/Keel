@@ -630,8 +630,10 @@ dependencies = [
 name = "raft-bench"
 version = "0.1.0"
 dependencies = [
+ "prost",
  "raft-transport",
  "tokio",
+ "tonic",
 ]
 
 [[package]]

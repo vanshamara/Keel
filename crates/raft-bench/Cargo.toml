@@ -6,5 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+prost = "0.12"
 raft-transport = { path = "../raft-transport" }
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }
+tonic = { version = "0.11", features = ["transport"] }
+
+[[bin]]
+name = "etcd-bench"
+path = "src/bin/etcd_bench.rs"

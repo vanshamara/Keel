@@ -1,0 +1,125 @@
+# Five-node local etcd cluster for comparison benchmarks.
+#
+# Run from the repository root with:
+#   docker compose -f docker/etcd-compose.yml up -d
+#
+# Host client endpoints:
+#   http://127.0.0.1:23791,http://127.0.0.1:23792,http://127.0.0.1:23793,http://127.0.0.1:23794,http://127.0.0.1:23795
+
+x-etcd-common: &etcd-common
+  image: quay.io/coreos/etcd:v3.5.13
+  networks:
+    - etcd-net
+  restart: unless-stopped
+
+services:
+  etcd-node1:
+    <<: *etcd-common
+    container_name: keel-etcd-node1
+    hostname: etcd-node1
+    volumes:
+      - etcd-node1-data:/etcd-data
+    command:
+      - /usr/local/bin/etcd
+      - --name=etcd-node1
+      - --data-dir=/etcd-data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://etcd-node1:2379
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --initial-advertise-peer-urls=http://etcd-node1:2380
+      - --initial-cluster=etcd-node1=http://etcd-node1:2380,etcd-node2=http://etcd-node2:2380,etcd-node3=http://etcd-node3:2380,etcd-node4=http://etcd-node4:2380,etcd-node5=http://etcd-node5:2380
+      - --initial-cluster-state=new
+      - --initial-cluster-token=keel-etcd-bench
+    ports:
+      - "23791:2379"
+
+  etcd-node2:
+    <<: *etcd-common
+    container_name: keel-etcd-node2
+    hostname: etcd-node2
+    volumes:
+      - etcd-node2-data:/etcd-data
+    command:
+      - /usr/local/bin/etcd
+      - --name=etcd-node2
+      - --data-dir=/etcd-data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://etcd-node2:2379
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --initial-advertise-peer-urls=http://etcd-node2:2380
+      - --initial-cluster=etcd-node1=http://etcd-node1:2380,etcd-node2=http://etcd-node2:2380,etcd-node3=http://etcd-node3:2380,etcd-node4=http://etcd-node4:2380,etcd-node5=http://etcd-node5:2380
+      - --initial-cluster-state=new
+      - --initial-cluster-token=keel-etcd-bench
+    ports:
+      - "23792:2379"
+
+  etcd-node3:
+    <<: *etcd-common
+    container_name: keel-etcd-node3
+    hostname: etcd-node3
+    volumes:
+      - etcd-node3-data:/etcd-data
+    command:
+      - /usr/local/bin/etcd
+      - --name=etcd-node3
+      - --data-dir=/etcd-data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://etcd-node3:2379
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --initial-advertise-peer-urls=http://etcd-node3:2380
+      - --initial-cluster=etcd-node1=http://etcd-node1:2380,etcd-node2=http://etcd-node2:2380,etcd-node3=http://etcd-node3:2380,etcd-node4=http://etcd-node4:2380,etcd-node5=http://etcd-node5:2380
+      - --initial-cluster-state=new
+      - --initial-cluster-token=keel-etcd-bench
+    ports:
+      - "23793:2379"
+
+  etcd-node4:
+    <<: *etcd-common
+    container_name: keel-etcd-node4
+    hostname: etcd-node4
+    volumes:
+      - etcd-node4-data:/etcd-data
+    command:
+      - /usr/local/bin/etcd
+      - --name=etcd-node4
+      - --data-dir=/etcd-data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://etcd-node4:2379
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --initial-advertise-peer-urls=http://etcd-node4:2380
+      - --initial-cluster=etcd-node1=http://etcd-node1:2380,etcd-node2=http://etcd-node2:2380,etcd-node3=http://etcd-node3:2380,etcd-node4=http://etcd-node4:2380,etcd-node5=http://etcd-node5:2380
+      - --initial-cluster-state=new
+      - --initial-cluster-token=keel-etcd-bench
+    ports:
+      - "23794:2379"
+
+  etcd-node5:
+    <<: *etcd-common
+    container_name: keel-etcd-node5
+    hostname: etcd-node5
+    volumes:
+      - etcd-node5-data:/etcd-data
+    command:
+      - /usr/local/bin/etcd
+      - --name=etcd-node5
+      - --data-dir=/etcd-data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://etcd-node5:2379
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --initial-advertise-peer-urls=http://etcd-node5:2380
+      - --initial-cluster=etcd-node1=http://etcd-node1:2380,etcd-node2=http://etcd-node2:2380,etcd-node3=http://etcd-node3:2380,etcd-node4=http://etcd-node4:2380,etcd-node5=http://etcd-node5:2380
+      - --initial-cluster-state=new
+      - --initial-cluster-token=keel-etcd-bench
+    ports:
+      - "23795:2379"
+
+volumes:
+  etcd-node1-data: {}
+  etcd-node2-data: {}
+  etcd-node3-data: {}
+  etcd-node4-data: {}
+  etcd-node5-data: {}
+
+networks:
+  etcd-net:
+    driver: bridge

@@ -168,7 +168,7 @@ multi-key transactions are added.
 
 ## Known Gaps
 
-- No comparable etcd benchmark has been collected yet.
+- The etcd comparison exists, but Keel has not been tuned to compete with etcd.
 - Membership changes are not implemented.
 - Lease reads are not implemented.
 - Transport chaos is wired in tests, not as a `raftkvd` runtime flag.
