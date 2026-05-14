@@ -1,25 +1,50 @@
 #![forbid(unsafe_code)]
+//! Pure, synchronous Raft state machine.
+//!
+//! `raft-core` owns only consensus state and deterministic transitions. It does
+//! not perform I/O, spawn tasks, read clocks, or persist data directly. Callers
+//! drive a [`Node`] by feeding it [`Message`] values through [`Node::step`] and
+//! periodic ticks through [`Node::tick`]. Each call returns [`Action`] values
+//! describing the side effects the outer driver must perform.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Stable identifier for one Raft server.
 pub type NodeId = u64;
+
+/// One-based index into the replicated log. Index zero is the empty-log base.
 pub type LogIndex = u64;
+
+/// Monotonic Raft term number.
 pub type Term = u64;
+
+/// Driver-local identifier for a client proposal waiting on commit.
 pub type ProposalId = u64;
+
+/// Driver-local identifier for a ReadIndex request waiting on quorum.
 pub type ReadId = u64;
 
+/// Static Raft cluster configuration for one node.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Config {
+    /// Local node id.
     pub id: NodeId,
+    /// Full static voting set, including `id`.
     pub voters: Vec<NodeId>,
+    /// Base election timeout measured in driver ticks.
     pub election_timeout_ticks: u64,
+    /// Deterministic per-term timeout spread added to the base timeout.
     pub election_timeout_jitter_ticks: u64,
+    /// Leader heartbeat interval measured in driver ticks.
     pub heartbeat_ticks: u64,
+    /// Maximum log entries sent in one AppendEntries message.
     pub max_entries_per_append: usize,
+    /// Whether followers run a PreVote round before incrementing term.
     pub enable_pre_vote: bool,
 }
 
 impl Config {
+    /// Create a static voting config, ensuring the local id is in the voter set.
     pub fn new(id: NodeId, mut voters: Vec<NodeId>) -> Self {
         if !voters.contains(&id) {
             voters.push(id);
@@ -38,63 +63,90 @@ impl Config {
         }
     }
 
+    /// Return every voter except the local node.
     pub fn peers(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.voters.iter().copied().filter(|id| *id != self.id)
     }
 
+    /// Return the quorum size for the current static voting set.
     pub fn majority(&self) -> usize {
         (self.voters.len() / 2) + 1
     }
 }
 
+/// Current Raft role for a node.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role {
+    /// Passive node that accepts leader RPCs and grants votes.
     Follower,
+    /// Node checking whether an election is likely to succeed before bumping term.
     PreCandidate,
+    /// Node soliciting votes for a real election term.
     Candidate,
+    /// Node accepting proposals and replicating log entries.
     Leader,
 }
 
+/// Durable Raft state that must survive process restarts.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HardState {
+    /// Highest term this node has observed.
     pub current_term: Term,
+    /// Candidate voted for in `current_term`, if any.
     pub voted_for: Option<NodeId>,
+    /// Highest log index known to be committed.
     pub commit_index: LogIndex,
 }
 
+/// Payload stored in one replicated log entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EntryKind {
+    /// Leader no-op entry used to establish a current-term commit.
     Noop,
+    /// Opaque client command bytes interpreted by the application layer.
     Command(Vec<u8>),
 }
 
+/// One entry in the replicated Raft log.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LogEntry {
+    /// One-based log position.
     pub index: LogIndex,
+    /// Term of the leader that created the entry.
     pub term: Term,
+    /// Application payload or Raft no-op marker.
     pub kind: EntryKind,
 }
 
+/// Metadata for a compacted log prefix.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SnapshotMetadata {
+    /// Highest log index included in the snapshot.
     pub last_included_index: LogIndex,
+    /// Term at `last_included_index`.
     pub last_included_term: Term,
 }
 
+/// Application snapshot plus the Raft metadata needed to resume replication.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Snapshot {
+    /// Log boundary represented by `data`.
     pub metadata: SnapshotMetadata,
+    /// Opaque application snapshot bytes.
     pub data: Vec<u8>,
 }
 
 impl Snapshot {
+    /// Build a snapshot from metadata and application bytes.
     pub fn new(metadata: SnapshotMetadata, data: Vec<u8>) -> Self {
         Self { metadata, data }
     }
 }
 
+/// Input event consumed by [`Node::step`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Message {
+    /// RequestVote RPC, also used for PreVote when `pre_vote` is true.
     RequestVote {
         from: NodeId,
         term: Term,
@@ -102,12 +154,14 @@ pub enum Message {
         last_log_term: Term,
         pre_vote: bool,
     },
+    /// Response to RequestVote or PreVote.
     RequestVoteResponse {
         from: NodeId,
         term: Term,
         granted: bool,
         pre_vote: bool,
     },
+    /// AppendEntries RPC carrying heartbeats, log entries, and ReadIndex tags.
     AppendEntries {
         from: NodeId,
         term: Term,
@@ -117,6 +171,7 @@ pub enum Message {
         leader_commit: LogIndex,
         read_id: Option<ReadId>,
     },
+    /// Response to AppendEntries with conflict metadata for fast backtracking.
     AppendEntriesResponse {
         from: NodeId,
         term: Term,
@@ -126,98 +181,108 @@ pub enum Message {
         conflict_term: Option<Term>,
         read_id: Option<ReadId>,
     },
+    /// InstallSnapshot RPC for followers that are behind the compacted prefix.
     InstallSnapshot {
         from: NodeId,
         term: Term,
         snapshot: Snapshot,
     },
+    /// Response to InstallSnapshot.
     InstallSnapshotResponse {
         from: NodeId,
         term: Term,
         last_included_index: LogIndex,
     },
-    Propose {
-        id: ProposalId,
-        data: Vec<u8>,
-    },
-    ReadIndexReq {
-        id: ReadId,
-    },
+    /// Local client proposal.
+    Propose { id: ProposalId, data: Vec<u8> },
+    /// Local linearizable-read request.
+    ReadIndexReq { id: ReadId },
+    /// Local timer event. Equivalent to calling [`Node::tick`].
     Tick,
 }
 
+/// Completion state for a proposal submitted to the local node.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProposalResult {
+    /// Proposal committed at the given log index.
     Committed { index: LogIndex },
+    /// Local node is not leader; `leader_id` is a best-effort routing hint.
     NotLeader { leader_id: Option<NodeId> },
 }
 
+/// Completion state for a ReadIndex request submitted to the local node.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ReadIndexResult {
+    /// The read is safe once the application has applied at least `index`.
     Ready { index: LogIndex },
+    /// Local node is not leader; `leader_id` is a best-effort routing hint.
     NotLeader { leader_id: Option<NodeId> },
 }
 
+/// Side effect requested by a Raft transition.
+///
+/// The outer driver is responsible for performing actions in a safe order:
+/// persist hard state and log changes before sending messages or notifying
+/// clients.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Action {
-    SendMessage {
-        to: NodeId,
-        msg: Message,
-    },
-    PersistHardState {
-        hard_state: HardState,
-    },
-    AppendLog {
-        entries: Vec<LogEntry>,
-    },
-    TruncateLog {
-        from: LogIndex,
-    },
-    ApplyEntry {
-        entry: LogEntry,
-    },
-    InstallSnapshot {
-        snapshot: Snapshot,
-    },
-    ResetElectionTimer {
-        timeout_ticks: u64,
-    },
+    /// Send a Raft message to a peer.
+    SendMessage { to: NodeId, msg: Message },
+    /// Persist durable Raft hard state.
+    PersistHardState { hard_state: HardState },
+    /// Append entries to stable log storage.
+    AppendLog { entries: Vec<LogEntry> },
+    /// Truncate stable log storage starting at `from`.
+    TruncateLog { from: LogIndex },
+    /// Apply one committed entry to the application state machine.
+    ApplyEntry { entry: LogEntry },
+    /// Persist or install a snapshot.
+    InstallSnapshot { snapshot: Snapshot },
+    /// Reset the election timer to the supplied timeout.
+    ResetElectionTimer { timeout_ticks: u64 },
+    /// Notify the driver that a proposal completed.
     NotifyProposal {
         id: ProposalId,
         result: ProposalResult,
     },
-    NotifyReadIndex {
-        id: ReadId,
-        result: ReadIndexResult,
-    },
+    /// Notify the driver that a ReadIndex request completed.
+    NotifyReadIndex { id: ReadId, result: ReadIndexResult },
 }
 
+/// Error returned when rebuilding a node from persisted state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RestoreError {
+    /// Restored log entries do not form a contiguous suffix.
     NonContiguousLog {
         expected_index: LogIndex,
         actual_index: LogIndex,
     },
+    /// Persisted commit index is below the restored snapshot boundary.
     CommitIndexBeforeSnapshot {
         commit_index: LogIndex,
         snapshot_index: LogIndex,
     },
+    /// Persisted commit index points past the restored log suffix.
     CommitIndexBeyondLog {
         commit_index: LogIndex,
         last_log_index: LogIndex,
     },
 }
 
+/// Error returned when compacting a node's log into a snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CompactError {
+    /// Snapshot does not move past the current compacted boundary.
     SnapshotDoesNotAdvance {
         snapshot_index: LogIndex,
         compacted_index: LogIndex,
     },
+    /// Snapshot tries to include entries that have not been applied yet.
     SnapshotBeyondApplied {
         snapshot_index: LogIndex,
         last_applied: LogIndex,
     },
+    /// Snapshot metadata does not match the node's log term at that index.
     SnapshotTermMismatch {
         snapshot_index: LogIndex,
         snapshot_term: Term,
@@ -253,6 +318,11 @@ struct AppendEntriesResponseInput {
     read_id: Option<ReadId>,
 }
 
+/// Deterministic Raft state machine for one node.
+///
+/// `Node` owns only Raft state. It emits [`Action`] values for persistence,
+/// messaging, application, and notification; callers decide how those actions
+/// are executed.
 #[derive(Clone, Debug)]
 pub struct Node {
     config: Config,
@@ -276,6 +346,7 @@ pub struct Node {
 }
 
 impl Node {
+    /// Create a fresh follower with an empty log and term zero.
     pub fn new(config: Config) -> Self {
         let election_timeout = Self::computed_timeout(&config, 0);
         Self {
@@ -300,6 +371,7 @@ impl Node {
         }
     }
 
+    /// Restore a node from durable hard state and an uncompacted log suffix.
     pub fn restore(
         config: Config,
         hard_state: HardState,
@@ -308,6 +380,12 @@ impl Node {
         Self::restore_with_snapshot(config, hard_state, None, log)
     }
 
+    /// Restore a node from durable hard state, optional snapshot, and log suffix.
+    ///
+    /// The log must begin immediately after the snapshot boundary when a
+    /// snapshot is present. The restored node starts as a follower and resumes
+    /// `last_applied` at the committed index because the application layer is
+    /// expected to recover committed state from the same durable data.
     pub fn restore_with_snapshot(
         config: Config,
         hard_state: HardState,
@@ -362,18 +440,22 @@ impl Node {
         })
     }
 
+    /// Return the local node id.
     pub fn id(&self) -> NodeId {
         self.config.id
     }
 
+    /// Return the node's current role.
     pub fn role(&self) -> Role {
         self.role
     }
 
+    /// Return the best-known current leader, if any.
     pub fn leader_id(&self) -> Option<NodeId> {
         self.leader_id
     }
 
+    /// Return the durable hard state that must be persisted before responses.
     pub fn hard_state(&self) -> HardState {
         HardState {
             current_term: self.current_term,
@@ -382,18 +464,22 @@ impl Node {
         }
     }
 
+    /// Return the current term.
     pub fn current_term(&self) -> Term {
         self.current_term
     }
 
+    /// Return the highest committed log index known to this node.
     pub fn commit_index(&self) -> LogIndex {
         self.commit_index
     }
 
+    /// Return the highest committed log index emitted as an apply action.
     pub fn last_applied(&self) -> LogIndex {
         self.last_applied
     }
 
+    /// Return the highest log index retained by the node.
     pub fn last_log_index(&self) -> LogIndex {
         self.log
             .last()
@@ -401,6 +487,7 @@ impl Node {
             .unwrap_or_else(|| self.snapshot_index())
     }
 
+    /// Return the term at the node's highest retained log index.
     pub fn last_log_term(&self) -> Term {
         self.log
             .last()
@@ -408,14 +495,20 @@ impl Node {
             .unwrap_or_else(|| self.snapshot_term())
     }
 
+    /// Return the retained, post-snapshot log suffix.
     pub fn log(&self) -> &[LogEntry] {
         &self.log
     }
 
+    /// Return the installed snapshot, if the log has been compacted.
     pub fn snapshot(&self) -> Option<&Snapshot> {
         self.snapshot.as_ref()
     }
 
+    /// Compact the applied log prefix into a snapshot and emit persistence actions.
+    ///
+    /// The snapshot must advance past the current compacted boundary, must not
+    /// include unapplied entries, and must name a term matching the node's log.
     pub fn compact_log(&mut self, snapshot: Snapshot) -> Result<Vec<Action>, CompactError> {
         let snapshot_index = snapshot.metadata.last_included_index;
         let compacted_index = self.snapshot_index();
@@ -449,6 +542,7 @@ impl Node {
         Ok(actions)
     }
 
+    /// Advance the node by one input message and return required side effects.
     pub fn step(&mut self, msg: Message) -> Vec<Action> {
         match msg {
             Message::Tick => self.tick(),
@@ -514,6 +608,10 @@ impl Node {
         }
     }
 
+    /// Advance the node's logical timer by one tick.
+    ///
+    /// Followers and candidates may start PreVote/election rounds. Leaders may
+    /// emit heartbeat AppendEntries messages.
     pub fn tick(&mut self) -> Vec<Action> {
         let mut actions = Vec::new();
         match self.role {
