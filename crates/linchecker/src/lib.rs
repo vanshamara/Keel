@@ -13,6 +13,7 @@ pub use history::{
     history_from_json, history_to_json, HistoryOperation, Operation, OperationStatus,
 };
 pub use models::Model;
+pub use viz::{render_failure_svg, timeline_events, TimelineEvent};
 pub use wgl::{check as wgl_check, check_operations as wgl_check_operations, WglError};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
