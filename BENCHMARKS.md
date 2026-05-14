@@ -7,7 +7,7 @@ show where the current design is slow.
 
 ## Environment
 
-- Machine: Vansh's MacBook Pro
+- Machine: local development laptop (Apple Silicon MacBook Pro)
 - Runtime: Docker Desktop, five-node `docker/docker-compose.yml` cluster
 - Client: host process using `raft-bench`
 - Value size: default 256 bytes
