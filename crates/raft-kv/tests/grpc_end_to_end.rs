@@ -386,19 +386,37 @@ async fn retry_propose_conf_change(
     }
 }
 
-async fn fetch_configuration_snapshot(
+async fn wait_for_learner_configuration_snapshot(
     peers: &[PeerAddress],
+    learner_id: NodeId,
+    learner_address: &str,
 ) -> raft_transport::ClusterConfigurationSnapshot {
     let deadline = Instant::now() + OPERATION_DEADLINE;
     let mut peer_index = 0;
+    let mut last_snapshot: Option<raft_transport::ClusterConfigurationSnapshot> = None;
     loop {
         if Instant::now() >= deadline {
-            panic!("fetch_configuration_snapshot exhausted deadline");
+            panic!(
+                "wait_for_learner_configuration_snapshot exhausted deadline; last snapshot: {last_snapshot:?}"
+            );
         }
         let peer = &peers[peer_index];
         match GrpcKvClient::connect(peer.uri.clone()).await {
             Ok(mut client) => match client.get_configuration().await {
-                Ok(snapshot) => return snapshot,
+                Ok(snapshot) => {
+                    let learner_present = snapshot.learners.contains(&learner_id);
+                    let address_present = snapshot.addresses.get(&learner_id).map(String::as_str)
+                        == Some(learner_address);
+                    let single_config = snapshot.voters_outgoing.is_empty();
+
+                    if learner_present && address_present && single_config {
+                        return snapshot;
+                    }
+
+                    last_snapshot = Some(snapshot);
+                    peer_index = (peer_index + 1) % peers.len();
+                    tokio::time::sleep(CLIENT_RETRY_DELAY).await;
+                }
                 Err(_) => {
                     peer_index = (peer_index + 1) % peers.len();
                     tokio::time::sleep(CLIENT_RETRY_DELAY).await;
@@ -433,8 +451,10 @@ async fn grpc_propose_conf_change_admits_a_new_learner_over_the_wire() {
         "AddLearner should commit over gRPC: got {outcome:?}"
     );
 
-    // GetConfiguration must reflect the new learner and address.
-    let snapshot = fetch_configuration_snapshot(&cluster.peers).await;
+    // GetConfiguration is a local snapshot RPC. Wait until at least one
+    // server has applied the committed membership entry.
+    let snapshot =
+        wait_for_learner_configuration_snapshot(&cluster.peers, 99, "http://127.0.0.1:1").await;
     assert!(
         snapshot.learners.contains(&99),
         "configuration should list node 99 as a learner: {:?}",
