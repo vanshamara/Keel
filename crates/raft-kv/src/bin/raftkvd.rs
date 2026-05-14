@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsString;
 use std::net::SocketAddr;
@@ -21,11 +22,15 @@ const DEFAULT_DRIVER_BATCH_SIZE: usize = 64;
 
 const USAGE: &str = "\
 Usage:
-  raftkvd --id <node-id> --peers <peers.toml path> --data-dir <directory> --listen <host:port> [--tick-ms <millis>] [--driver-batch-size <n>]
+  raftkvd --id <node-id> --peers <peers.toml path> --data-dir <directory> --listen <host:port> [--tick-ms <millis>] [--driver-batch-size <n>] [--bootstrap-voter <node-id>]...
 
 All four named arguments are required. The node's URI in peers.toml is the
 address that other peers will dial; --listen is the local bind address (often
 0.0.0.0:<port> when running inside a container).
+
+If --bootstrap-voter is omitted, every node in peers.toml starts as a voter.
+For a brand-new live node, include its address in peers.toml but pass only the
+current cluster voters with repeated --bootstrap-voter flags.
 ";
 
 #[derive(Debug)]
@@ -36,6 +41,7 @@ struct RuntimeArgs {
     listen_addr: SocketAddr,
     tick_interval: Duration,
     driver_batch_size: usize,
+    bootstrap_voters: Vec<NodeId>,
 }
 
 #[derive(Debug)]
@@ -46,6 +52,7 @@ enum ServerBootError {
     StorageDir(std::io::Error),
     Start(ServerStartError),
     SelfNotInPeers { node_id: NodeId },
+    BootstrapVoterNotInPeers { node_id: NodeId },
     Transport(tonic::transport::Error),
 }
 
@@ -63,6 +70,12 @@ impl std::fmt::Display for ServerBootError {
                 write!(
                     formatter,
                     "peers.toml does not declare an entry for node id {node_id}"
+                )
+            }
+            Self::BootstrapVoterNotInPeers { node_id } => {
+                write!(
+                    formatter,
+                    "bootstrap voter {node_id} is not declared in peers.toml"
                 )
             }
             Self::Transport(error) => write!(formatter, "gRPC server transport error: {error}"),
@@ -99,11 +112,7 @@ async fn run_server_until_shutdown() -> Result<(), ServerBootError> {
     let cluster_config =
         load_peers_toml(&parsed_args.peers_path).map_err(ServerBootError::Cluster)?;
     let self_peer = find_self_peer(&cluster_config, parsed_args.node_id)?;
-    let peer_ids: Vec<NodeId> = cluster_config
-        .peers
-        .iter()
-        .map(|peer| peer.node_id)
-        .collect();
+    let bootstrap_voters = select_bootstrap_voters(&cluster_config, &parsed_args)?;
 
     eprintln!(
         "raftkvd: starting node id {} at {} (advertised uri {})",
@@ -119,7 +128,7 @@ async fn run_server_until_shutdown() -> Result<(), ServerBootError> {
         .map_err(ServerBootError::Storage)?;
 
     let node_config = Config::new(parsed_args.node_id);
-    let configuration = Configuration::single(peer_ids);
+    let configuration = Configuration::single(bootstrap_voters);
     // Seed the address book from peers.toml. Runtime ConfChange entries
     // will register any additional addresses for nodes admitted later.
     let mut bootstrap_addresses: std::collections::BTreeMap<NodeId, String> =
@@ -212,6 +221,7 @@ fn parse_args(
     let mut listen_addr: Option<SocketAddr> = None;
     let mut tick_interval: Duration = DEFAULT_TICK_INTERVAL;
     let mut driver_batch_size: usize = DEFAULT_DRIVER_BATCH_SIZE;
+    let mut bootstrap_voters: Vec<NodeId> = Vec::new();
 
     let mut iter = raw_arguments.into_iter();
     while let Some(raw_flag) = iter.next() {
@@ -270,6 +280,20 @@ fn parse_args(
                     ));
                 }
             }
+            "--bootstrap-voter" => {
+                let value_text = take_string_argument(&flag_text, iter.next())?;
+                let parsed_id: NodeId = value_text.parse().map_err(|_| {
+                    ServerBootError::Usage(format!(
+                        "expected an unsigned integer node id for --bootstrap-voter, got `{value_text}`"
+                    ))
+                })?;
+                if bootstrap_voters.contains(&parsed_id) {
+                    return Err(ServerBootError::Usage(format!(
+                        "duplicate --bootstrap-voter value `{parsed_id}`"
+                    )));
+                }
+                bootstrap_voters.push(parsed_id);
+            }
             "--help" | "-h" => {
                 return Err(ServerBootError::Usage(String::new()));
             }
@@ -296,7 +320,35 @@ fn parse_args(
         listen_addr,
         tick_interval,
         driver_batch_size,
+        bootstrap_voters,
     })
+}
+
+fn select_bootstrap_voters(
+    cluster_config: &StaticClusterConfig,
+    parsed_args: &RuntimeArgs,
+) -> Result<Vec<NodeId>, ServerBootError> {
+    if parsed_args.bootstrap_voters.is_empty() {
+        return Ok(cluster_config
+            .peers
+            .iter()
+            .map(|peer| peer.node_id)
+            .collect());
+    }
+
+    let peer_ids: BTreeSet<NodeId> = cluster_config
+        .peers
+        .iter()
+        .map(|peer| peer.node_id)
+        .collect();
+
+    for voter_id in &parsed_args.bootstrap_voters {
+        if !peer_ids.contains(voter_id) {
+            return Err(ServerBootError::BootstrapVoterNotInPeers { node_id: *voter_id });
+        }
+    }
+
+    Ok(parsed_args.bootstrap_voters.clone())
 }
 
 fn find_self_peer(
@@ -331,4 +383,116 @@ fn take_path_argument(
         .ok_or_else(|| ServerBootError::Usage(format!("flag `{flag_text}` requires a value")))?;
 
     Ok(PathBuf::from(raw_value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os_args(parts: &[&str]) -> Vec<OsString> {
+        parts.iter().map(OsString::from).collect()
+    }
+
+    fn cluster_config(ids: &[NodeId]) -> StaticClusterConfig {
+        let peers = ids
+            .iter()
+            .map(|id| PeerAddress {
+                node_id: *id,
+                uri: format!("http://node-{id}:500{id}"),
+            })
+            .collect();
+
+        StaticClusterConfig { peers }
+    }
+
+    fn base_args_with(extra_args: &[&str]) -> Vec<OsString> {
+        let mut args = os_args(&[
+            "--id",
+            "99",
+            "--peers",
+            "peers.toml",
+            "--data-dir",
+            "data",
+            "--listen",
+            "127.0.0.1:5999",
+        ]);
+        args.extend(os_args(extra_args));
+        args
+    }
+
+    #[test]
+    fn parse_args_accepts_repeated_bootstrap_voters() {
+        let parsed_args = parse_args(base_args_with(&[
+            "--bootstrap-voter",
+            "1",
+            "--bootstrap-voter",
+            "2",
+            "--bootstrap-voter",
+            "3",
+        ]))
+        .expect("args should parse");
+
+        assert_eq!(parsed_args.bootstrap_voters, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn parse_args_rejects_duplicate_bootstrap_voters() {
+        let error = parse_args(base_args_with(&[
+            "--bootstrap-voter",
+            "1",
+            "--bootstrap-voter",
+            "1",
+        ]))
+        .expect_err("duplicate bootstrap voters should be rejected");
+
+        let ServerBootError::Usage(message) = error else {
+            panic!("expected usage error, got {error:?}");
+        };
+        assert!(message.contains("duplicate --bootstrap-voter"));
+    }
+
+    #[test]
+    fn select_bootstrap_voters_defaults_to_all_peers() {
+        let parsed_args = parse_args(base_args_with(&[])).expect("args should parse");
+        let selected_voters = select_bootstrap_voters(&cluster_config(&[1, 2, 3]), &parsed_args)
+            .expect("default bootstrap voters should be selected");
+
+        assert_eq!(selected_voters, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn select_bootstrap_voters_uses_explicit_current_voters() {
+        let parsed_args = parse_args(base_args_with(&[
+            "--bootstrap-voter",
+            "1",
+            "--bootstrap-voter",
+            "2",
+            "--bootstrap-voter",
+            "3",
+        ]))
+        .expect("args should parse");
+        let selected_voters =
+            select_bootstrap_voters(&cluster_config(&[1, 2, 3, 99]), &parsed_args)
+                .expect("explicit bootstrap voters should be valid");
+
+        assert_eq!(selected_voters, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn select_bootstrap_voters_rejects_unknown_voter() {
+        let parsed_args = parse_args(base_args_with(&[
+            "--bootstrap-voter",
+            "1",
+            "--bootstrap-voter",
+            "4",
+        ]))
+        .expect("args should parse");
+        let error = select_bootstrap_voters(&cluster_config(&[1, 2, 3]), &parsed_args)
+            .expect_err("unknown bootstrap voter should be rejected");
+
+        let ServerBootError::BootstrapVoterNotInPeers { node_id } = error else {
+            panic!("expected bootstrap voter error, got {error:?}");
+        };
+        assert_eq!(node_id, 4);
+    }
 }

@@ -2821,6 +2821,50 @@ mod tests {
     }
 
     #[test]
+    fn compile_conf_change_rejects_removing_the_final_voter() {
+        // A single-voter cluster cannot lose its only voter: the resulting
+        // configuration would have no quorum and the group would be dead.
+        // Operators may have learners hanging around but those cannot stand
+        // in for voters, so the rejection must look at `voters` alone.
+        let current_voters_only = Configuration::single([1]);
+        let rejection =
+            compile_conf_change(&current_voters_only, &ConfChangeSpec::Remove { id: 1 })
+                .expect_err("removing the only voter must be rejected");
+        assert_eq!(rejection, ConfChangeRejection::WouldRemoveLastVoter);
+
+        // Having learners around doesn't change the answer: learners never
+        // count toward quorum, so they cannot save a cluster whose voters
+        // are about to drop to zero.
+        let with_learners = Configuration::single_with_learners([1], [7, 8]);
+        let rejection_with_learners =
+            compile_conf_change(&with_learners, &ConfChangeSpec::Remove { id: 1 })
+                .expect_err("removing the only voter must be rejected even when learners exist");
+        assert_eq!(
+            rejection_with_learners,
+            ConfChangeRejection::WouldRemoveLastVoter
+        );
+
+        // Sanity: removing one of several voters still works.
+        let three_voters = Configuration::single([1, 2, 3]);
+        let (target, address_updates) =
+            compile_conf_change(&three_voters, &ConfChangeSpec::Remove { id: 2 })
+                .expect("removing a non-last voter should succeed");
+        assert_eq!(
+            target.voters().iter().copied().collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+        assert!(address_updates.is_empty());
+
+        // Removing a learner is also fine when at least one voter remains.
+        let voters_plus_learner = Configuration::single_with_learners([1, 2], [9]);
+        let (target_after_learner_removal, _) =
+            compile_conf_change(&voters_plus_learner, &ConfChangeSpec::Remove { id: 9 })
+                .expect("removing a learner with voters remaining should succeed");
+        assert!(!target_after_learner_removal.is_learner(9));
+        assert_eq!(target_after_learner_removal.voters().len(), 2);
+    }
+
+    #[test]
     fn snapshot_metadata_seeds_baseline_configuration_on_restore_in_joint_state() {
         // A node compacts its log while the cluster is mid-membership-change.
         // The snapshot's metadata carries the joint configuration; on

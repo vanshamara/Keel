@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use raft_core::{Config, Configuration, NodeId};
+use raft_core::{Config, Configuration, HardState, NodeId, Snapshot, SnapshotMetadata};
 use raft_kv::server::{PeerOutbox, RaftKvServer, RaftKvServerConfig, SpawnedServer};
 use raft_storage::raft::RaftStorage;
 use raft_transport::{
@@ -168,6 +168,97 @@ async fn mixed_burst_drains_reads_and_writes_in_one_batch() {
 enum MixedBurstOutcome {
     Read(ClientReadIndexOutcome),
     Write(ClientKvCommandOutcome),
+}
+
+/// On spawn the driver must merge runtime-admitted peer addresses out of the
+/// recovered snapshot into its in-memory peer table. Without this, a node
+/// that restarts after a snapshot has compacted away the admitting
+/// `ConfChange` entry would forget how to reach learners admitted at
+/// runtime, leaving them silently unreachable until an operator notices.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn driver_seeds_address_book_from_recovered_snapshot_on_spawn() {
+    let storage_dir = TempDir::new().expect("temp dir should be created");
+    let wal_path = storage_dir.path().join("wal");
+    let snapshot_dir = storage_dir.path().join("snapshots");
+    std::fs::create_dir_all(&snapshot_dir).expect("snapshot directory should be created");
+
+    let learner_id: NodeId = 99;
+    let learner_address = "http://recovered-from-snapshot:5099";
+
+    // Stage a snapshot on disk whose metadata.addresses carries a learner
+    // address that the bootstrap peers.toml below will *not* know about.
+    {
+        let mut storage = RaftStorage::open_with_snapshot_dir(&wal_path, &snapshot_dir)
+            .expect("raft storage should open");
+        storage
+            .persist_hard_state(HardState {
+                current_term: 1,
+                voted_for: None,
+                commit_index: 1,
+            })
+            .expect("hard state persist should succeed");
+        let mut snapshot_addresses = BTreeMap::new();
+        snapshot_addresses.insert(1_u64, "http://snapshot-self:5999".to_owned());
+        snapshot_addresses.insert(learner_id, learner_address.to_owned());
+        // The KV state machine refuses to restore from an empty blob, so
+        // produce a valid (but empty) KV snapshot for the data payload.
+        let empty_kv_state = raft_kv::KvStateMachine::new().snapshot();
+        let snapshot = Snapshot::new(
+            SnapshotMetadata {
+                last_included_index: 1,
+                last_included_term: 1,
+                configuration: Configuration::single([1]),
+                addresses: snapshot_addresses,
+            },
+            empty_kv_state,
+        );
+        storage
+            .save_snapshot(snapshot)
+            .expect("snapshot should save");
+        storage.sync().expect("storage sync should succeed");
+    }
+
+    // Re-open storage: `recovered.snapshot` now carries the learner's
+    // address. Spawn the server with bootstrap peer_addresses that
+    // intentionally omit that learner.
+    let storage = RaftStorage::open_with_snapshot_dir(&wal_path, &snapshot_dir)
+        .expect("raft storage should reopen");
+
+    let mut bootstrap_addresses = BTreeMap::new();
+    bootstrap_addresses.insert(1_u64, "http://bootstrap-self:5001".to_owned());
+
+    let server_config = RaftKvServerConfig::new(Config::new(1), Configuration::single([1]))
+        .with_peer_addresses(bootstrap_addresses)
+        .with_tick_interval(Duration::from_millis(5));
+
+    let SpawnedServer {
+        server,
+        driver_handle,
+        peer_outboxes: _,
+        new_peer_outboxes: _,
+    } = RaftKvServer::spawn(server_config, storage).expect("server should spawn");
+
+    // The driver's address book is observable through `GetConfiguration`.
+    // It must contain the learner the snapshot recorded.
+    let snapshot_view = server
+        .handle_get_configuration()
+        .await
+        .expect("get configuration should succeed");
+
+    assert_eq!(
+        snapshot_view.addresses.get(&learner_id).map(String::as_str),
+        Some(learner_address),
+        "driver should seed peer_addresses from snapshot.metadata.addresses; \
+         got {:?}",
+        snapshot_view.addresses
+    );
+    assert_eq!(
+        snapshot_view.addresses.get(&1_u64).map(String::as_str),
+        Some("http://bootstrap-self:5001"),
+        "bootstrap peers.toml entries must still win for ids in both maps"
+    );
+
+    driver_handle.abort();
 }
 
 struct TestCluster {

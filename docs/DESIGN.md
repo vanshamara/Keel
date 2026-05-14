@@ -191,9 +191,9 @@ multi-key transactions are added.
 ## Known Gaps
 
 - The etcd comparison exists, but Keel has not been tuned to compete with etcd.
-- Adding a brand new process to a live Docker cluster needs a cleaner operator
-  story. The code supports learners and runtime peer links, but the demo path
-  focuses on voter removal.
+- Adding a brand new process uses `conf add-learner` plus `raftkvd
+  --bootstrap-voter` flags so `peers.toml` can act as an address book. The
+  polished Docker script still focuses on voter removal.
 - Lease reads are not implemented.
 - Transport chaos is wired in tests, not as a `raftkvd` runtime flag.
 - Mixed write-heavy performance is limited by consensus, fsync, and the single

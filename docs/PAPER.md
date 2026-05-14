@@ -189,13 +189,14 @@ the final `C_new` entry, otherwise it can stay stuck in joint state.
 - No lease reads.
 - No multi-key transactions.
 - No watches or prefix scans.
-- Runtime add-node demos are basic. Removal is the polished Docker path.
+- Runtime add-node support exists through `conf add-learner` and
+  `raftkvd --bootstrap-voter`, but removal is the polished Docker path.
 - Performance is not tuned against etcd.
 
 ## Future Work
 
 - Longer randomized and multi-process chaos runs.
-- Cleaner operator workflow for adding a brand new live node.
+- Docker script for adding, catching up, and promoting a brand new live node.
 - More metrics around commit latency, follower lag, and snapshot installs.
 - Separate read and write scheduling in the server driver.
 - TLS and authentication for real deployments.
