@@ -15,6 +15,7 @@ Workloads:
   sequential-put        One client issuing Put operations serially.
   concurrent-put        Multiple clients issuing Put operations in parallel.
   linearizable-read     Multiple clients issuing ReadIndex Get operations.
+  mixed                 50/50 ReadIndex Get and Put operations.
 
 Options:
   --operations <n>      Operation count to measure. Default: 1000.
@@ -264,6 +265,22 @@ fn print_report(report: &BenchmarkReport) {
     println!("latency_p95_us: {:.3}", micros(report.latency.p95));
     println!("latency_p99_us: {:.3}", micros(report.latency.p99));
     println!("latency_max_us: {:.3}", micros(report.latency.max));
+
+    if let Some(read_latency) = &report.read_latency {
+        print_latency_breakdown("read", read_latency);
+    }
+    if let Some(write_latency) = &report.write_latency {
+        print_latency_breakdown("write", write_latency);
+    }
+}
+
+fn print_latency_breakdown(label: &str, latency: &raft_bench::LatencySummary) {
+    println!("{label}_latency_count: {}", latency.count);
+    println!("{label}_latency_avg_us: {:.3}", micros(latency.avg));
+    println!("{label}_latency_p50_us: {:.3}", micros(latency.p50));
+    println!("{label}_latency_p95_us: {:.3}", micros(latency.p95));
+    println!("{label}_latency_p99_us: {:.3}", micros(latency.p99));
+    println!("{label}_latency_max_us: {:.3}", micros(latency.max));
 }
 
 fn micros(duration: Duration) -> f64 {

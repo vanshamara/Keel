@@ -21,6 +21,7 @@ use crate::{decode_command, encode_command, KvCommand, KvError, KvOp, KvResult, 
 const DEFAULT_TICK_INTERVAL: Duration = Duration::from_millis(10);
 const DEFAULT_INBOX_CAPACITY: usize = 1024;
 const DEFAULT_OUTBOX_CAPACITY: usize = 1024;
+const DEFAULT_DRIVER_BATCH_SIZE: usize = 64;
 
 /// Configuration for spawning a `RaftKvServer`.
 ///
@@ -41,6 +42,7 @@ pub struct RaftKvServerConfig {
     pub inbox_capacity: usize,
     pub outbox_capacity: usize,
     pub route_get_through_read_index: bool,
+    pub driver_batch_size: usize,
 }
 
 impl RaftKvServerConfig {
@@ -51,6 +53,7 @@ impl RaftKvServerConfig {
             inbox_capacity: DEFAULT_INBOX_CAPACITY,
             outbox_capacity: DEFAULT_OUTBOX_CAPACITY,
             route_get_through_read_index: true,
+            driver_batch_size: DEFAULT_DRIVER_BATCH_SIZE,
         }
     }
 
@@ -61,6 +64,11 @@ impl RaftKvServerConfig {
 
     pub fn with_route_get_through_read_index(mut self, enabled: bool) -> Self {
         self.route_get_through_read_index = enabled;
+        self
+    }
+
+    pub fn with_driver_batch_size(mut self, driver_batch_size: usize) -> Self {
+        self.driver_batch_size = driver_batch_size.max(1);
         self
     }
 }
@@ -186,8 +194,10 @@ struct Driver {
     next_proposal_id: ProposalId,
     next_read_id: ReadId,
     request_receiver: mpsc::Receiver<DriverRequest>,
+    deferred_request: Option<DriverRequest>,
     tick_interval: Duration,
     route_get_through_read_index: bool,
+    driver_batch_size: usize,
 }
 
 impl RaftKvServer {
@@ -237,8 +247,10 @@ impl RaftKvServer {
             next_proposal_id: 1,
             next_read_id: 1,
             request_receiver,
+            deferred_request: None,
             tick_interval: config.tick_interval,
             route_get_through_read_index: config.route_get_through_read_index,
+            driver_batch_size: config.driver_batch_size,
         };
 
         let driver_handle = tokio::spawn(async move {
@@ -266,6 +278,11 @@ impl Driver {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
+            if let Some(request) = self.deferred_request.take() {
+                self.handle_request(request);
+                continue;
+            }
+
             tokio::select! {
                 _ = tick.tick() => {
                     let actions = self.node.tick();
@@ -273,9 +290,42 @@ impl Driver {
                 }
                 received = self.request_receiver.recv() => {
                     let Some(request) = received else { break };
-                    self.handle_request(request);
+                    self.handle_request_batch(request);
                 }
             }
+        }
+    }
+
+    fn handle_request_batch(&mut self, first_request: DriverRequest) {
+        let mut actions: Vec<Action> = Vec::new();
+
+        let DriverRequest::ProposeCommand { command, reply } = first_request else {
+            self.handle_request(first_request);
+            return;
+        };
+
+        self.handle_propose_command(command, reply, &mut actions);
+
+        for _ in 1..self.driver_batch_size {
+            match self.request_receiver.try_recv() {
+                Ok(DriverRequest::ProposeCommand { command, reply }) => {
+                    self.handle_propose_command(command, reply, &mut actions);
+                }
+                Ok(request) => {
+                    self.deferred_request = Some(request);
+                    break;
+                }
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    break;
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    break;
+                }
+            }
+        }
+
+        if !actions.is_empty() {
+            self.process_actions(actions);
         }
     }
 
@@ -287,42 +337,8 @@ impl Driver {
                 let _ = ack.send(());
             }
             DriverRequest::ProposeCommand { command, reply } => {
-                if self.route_get_through_read_index {
-                    if let ClientKvOp::Get { key } = &command.op {
-                        let key_for_read = key.clone();
-                        let read_id = self.next_read_id;
-                        self.next_read_id += 1;
-
-                        self.pending_reads.insert(
-                            read_id,
-                            PendingRead {
-                                key: key_for_read,
-                                reply: PendingReadReply::Command(reply),
-                            },
-                        );
-
-                        let actions = self.node.step(Message::ReadIndexReq { id: read_id });
-                        self.process_actions(actions);
-                        return;
-                    }
-                }
-
-                let kv_command = KvCommand {
-                    client_id: command.client_id,
-                    sequence: command.sequence,
-                    op: kv_op_from_client_op(command.op),
-                };
-                let encoded_command = encode_command(&kv_command);
-                let proposal_id = self.next_proposal_id;
-                self.next_proposal_id += 1;
-
-                self.pending_proposals
-                    .insert(proposal_id, PendingProposal { sender: reply });
-
-                let actions = self.node.step(Message::Propose {
-                    id: proposal_id,
-                    data: encoded_command,
-                });
+                let mut actions: Vec<Action> = Vec::new();
+                self.handle_propose_command(command, reply, &mut actions);
                 self.process_actions(actions);
             }
             DriverRequest::ReadIndexGet { request, reply } => {
@@ -341,6 +357,49 @@ impl Driver {
                 self.process_actions(actions);
             }
         }
+    }
+
+    fn handle_propose_command(
+        &mut self,
+        command: ClientKvCommand,
+        reply: oneshot::Sender<ClientKvCommandOutcome>,
+        actions: &mut Vec<Action>,
+    ) {
+        if self.route_get_through_read_index {
+            if let ClientKvOp::Get { key } = &command.op {
+                let key_for_read = key.clone();
+                let read_id = self.next_read_id;
+                self.next_read_id += 1;
+
+                self.pending_reads.insert(
+                    read_id,
+                    PendingRead {
+                        key: key_for_read,
+                        reply: PendingReadReply::Command(reply),
+                    },
+                );
+
+                actions.extend(self.node.step(Message::ReadIndexReq { id: read_id }));
+                return;
+            }
+        }
+
+        let kv_command = KvCommand {
+            client_id: command.client_id,
+            sequence: command.sequence,
+            op: kv_op_from_client_op(command.op),
+        };
+        let encoded_command = encode_command(&kv_command);
+        let proposal_id = self.next_proposal_id;
+        self.next_proposal_id += 1;
+
+        self.pending_proposals
+            .insert(proposal_id, PendingProposal { sender: reply });
+
+        actions.extend(self.node.step(Message::Propose {
+            id: proposal_id,
+            data: encoded_command,
+        }));
     }
 
     fn process_actions(&mut self, actions: Vec<Action>) {

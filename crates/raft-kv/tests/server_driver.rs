@@ -64,6 +64,53 @@ async fn duplicate_client_sequence_returns_cached_previous_value_through_driver(
     cluster.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_write_burst_commits_all_commands_through_batched_driver() {
+    let cluster = TestCluster::spawn_with_driver_batch_size(vec![1, 2, 3], 8).await;
+
+    let mut write_handles = Vec::new();
+    for operation_index in 0..8_u64 {
+        let servers = cluster.servers.clone();
+        write_handles.push(tokio::spawn(async move {
+            let key = format!("burst-{operation_index:03}");
+            let value = format!("value-{operation_index:03}");
+            cluster_put(
+                &servers,
+                10_000 + operation_index,
+                1,
+                &key,
+                value.as_bytes(),
+            )
+            .await
+        }));
+    }
+
+    for handle in write_handles {
+        let outcome = tokio::time::timeout(COMMAND_DEADLINE, handle)
+            .await
+            .expect("burst write should finish before deadline")
+            .expect("write task should join");
+        assert!(
+            matches!(outcome, ClientKvCommandOutcome::Value(None)),
+            "burst write should commit, got {outcome:?}"
+        );
+    }
+
+    for operation_index in [0_u64, 3, 7] {
+        let key = format!("burst-{operation_index:03}");
+        let expected_value = format!("value-{operation_index:03}").into_bytes();
+        let read_outcome = cluster_read_index_get(&cluster.servers, &key).await;
+        match read_outcome {
+            ClientReadIndexOutcome::Value(value) => {
+                assert_eq!(value, Some(expected_value));
+            }
+            other => panic!("expected value response, got {other:?}"),
+        }
+    }
+
+    cluster.shutdown().await;
+}
+
 struct TestCluster {
     servers: Vec<RaftKvServer>,
     driver_handles: Vec<JoinHandle<()>>,
@@ -73,6 +120,10 @@ struct TestCluster {
 
 impl TestCluster {
     async fn spawn(node_ids: Vec<NodeId>) -> Self {
+        Self::spawn_with_driver_batch_size(node_ids, 64).await
+    }
+
+    async fn spawn_with_driver_batch_size(node_ids: Vec<NodeId>, driver_batch_size: usize) -> Self {
         let mut storage_dirs: Vec<TempDir> = Vec::with_capacity(node_ids.len());
         let mut spawned_servers: Vec<SpawnedServer> = Vec::with_capacity(node_ids.len());
 
@@ -86,8 +137,9 @@ impl TestCluster {
                 .expect("raft storage should open");
 
             let node_config = Config::new(*node_id, node_ids.clone());
-            let server_config =
-                RaftKvServerConfig::new(node_config).with_tick_interval(Duration::from_millis(5));
+            let server_config = RaftKvServerConfig::new(node_config)
+                .with_tick_interval(Duration::from_millis(5))
+                .with_driver_batch_size(driver_batch_size);
 
             let spawned = RaftKvServer::spawn(server_config, storage).expect("server should spawn");
 

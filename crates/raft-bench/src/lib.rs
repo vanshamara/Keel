@@ -109,6 +109,17 @@ impl Workload {
         }
     }
 
+    pub fn mixed_read_write(operations: usize, clients: usize) -> Self {
+        Self {
+            kind: WorkloadKind::MixedReadWrite,
+            operations,
+            connections: clients.max(1),
+            clients: clients.max(1),
+            key_bytes: 16,
+            value_bytes: 256,
+        }
+    }
+
     pub fn with_operations(mut self, operations: usize) -> Self {
         self.operations = operations;
         self
@@ -172,6 +183,8 @@ pub struct BenchmarkReport {
     pub successful_operations: usize,
     pub elapsed: Duration,
     pub latency: LatencySummary,
+    pub read_latency: Option<LatencySummary>,
+    pub write_latency: Option<LatencySummary>,
 }
 
 impl BenchmarkReport {
@@ -230,7 +243,6 @@ impl LatencySummary {
 #[derive(Debug)]
 pub enum BenchError {
     NoPeers,
-    MixedWorkloadNotImplemented,
     OperationExhausted {
         attempts: usize,
         last_status: String,
@@ -248,12 +260,6 @@ impl fmt::Display for BenchError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoPeers => write!(formatter, "cluster config has no peers"),
-            Self::MixedWorkloadNotImplemented => {
-                write!(
-                    formatter,
-                    "mixed read/write workload is not implemented yet"
-                )
-            }
             Self::OperationExhausted {
                 attempts,
                 last_status,
@@ -301,7 +307,7 @@ pub async fn run_benchmark(
         WorkloadKind::SequentialPuts => run_sequential_puts(cluster_config, config).await,
         WorkloadKind::ConcurrentPuts => run_concurrent_puts(cluster_config, config).await,
         WorkloadKind::LinearizableReads => run_linearizable_reads(cluster_config, config).await,
-        WorkloadKind::MixedReadWrite => Err(BenchError::MixedWorkloadNotImplemented),
+        WorkloadKind::MixedReadWrite => run_mixed_read_write(cluster_config, config).await,
     }
 }
 
@@ -338,7 +344,7 @@ async fn run_sequential_puts(
     config: BenchmarkConfig,
 ) -> Result<BenchmarkReport, BenchError> {
     let mut worker = BenchmarkWorker::new(cluster_config);
-    let mut latencies = Vec::with_capacity(config.workload.operations);
+    let mut write_latencies = Vec::with_capacity(config.workload.operations);
     let start_time = Instant::now();
 
     for operation_index in 0..config.workload.operations {
@@ -353,13 +359,14 @@ async fn run_sequential_puts(
         };
 
         worker.submit_command(command, &config).await?;
-        latencies.push(operation_start.elapsed());
+        write_latencies.push(operation_start.elapsed());
     }
 
-    Ok(report_from_latencies(
+    Ok(report_from_operation_latencies(
         config.workload,
         start_time.elapsed(),
-        latencies,
+        Vec::new(),
+        write_latencies,
     ))
 }
 
@@ -407,15 +414,16 @@ async fn run_concurrent_puts(
         }));
     }
 
-    let mut latencies = Vec::with_capacity(config.workload.operations);
+    let mut write_latencies = Vec::with_capacity(config.workload.operations);
     for handle in handles {
-        latencies.extend(handle.await??);
+        write_latencies.extend(handle.await??);
     }
 
-    Ok(report_from_latencies(
+    Ok(report_from_operation_latencies(
         config.workload,
         start_time.elapsed(),
-        latencies,
+        Vec::new(),
+        write_latencies,
     ))
 }
 
@@ -459,15 +467,90 @@ async fn run_linearizable_reads(
         }));
     }
 
-    let mut latencies = Vec::with_capacity(config.workload.operations);
+    let mut read_latencies = Vec::with_capacity(config.workload.operations);
     for handle in handles {
-        latencies.extend(handle.await??);
+        read_latencies.extend(handle.await??);
     }
 
-    Ok(report_from_latencies(
+    Ok(report_from_operation_latencies(
         config.workload,
         start_time.elapsed(),
-        latencies,
+        read_latencies,
+        Vec::new(),
+    ))
+}
+
+async fn run_mixed_read_write(
+    cluster_config: StaticClusterConfig,
+    config: BenchmarkConfig,
+) -> Result<BenchmarkReport, BenchError> {
+    let preload_count = config.workload.operations.clamp(1, READ_PRELOAD_LIMIT);
+    preload_mixed_keys(&cluster_config, &config, preload_count).await?;
+
+    let worker_count = config.workload.clients.max(1);
+    let start_time = Instant::now();
+    let mut handles = Vec::with_capacity(worker_count);
+
+    for worker_index in 0..worker_count {
+        let worker_config = config.clone();
+        let worker_cluster = cluster_config.clone();
+        handles.push(tokio::spawn(async move {
+            let mut worker = BenchmarkWorker::new(worker_cluster);
+            let mut read_latencies = Vec::new();
+            let mut write_latencies = Vec::new();
+            let operation_count = operations_for_worker(
+                worker_config.workload.operations,
+                worker_count,
+                worker_index,
+            );
+            let mut write_sequence = 1_u64;
+
+            for local_index in 0..operation_count {
+                let operation_index = worker_index + local_index * worker_count;
+                let key_index = operation_index % preload_count;
+                let operation_start = Instant::now();
+
+                if operation_index % 2 == 0 {
+                    let read_request = ClientReadIndexGet {
+                        key: make_key("mixed-key", key_index, worker_config.workload.key_bytes),
+                        read_id: worker_config.client_id_base + 30_000_000 + operation_index as u64,
+                    };
+
+                    worker.read_index_get(read_request, &worker_config).await?;
+                    read_latencies.push(operation_start.elapsed());
+                } else {
+                    let command = ClientKvCommand {
+                        client_id: worker_config.client_id_base + worker_index as u64,
+                        sequence: write_sequence,
+                        op: ClientKvOp::Put {
+                            key: make_key("mixed-key", key_index, worker_config.workload.key_bytes),
+                            value: make_value(operation_index, worker_config.workload.value_bytes),
+                        },
+                    };
+
+                    write_sequence += 1;
+                    worker.submit_command(command, &worker_config).await?;
+                    write_latencies.push(operation_start.elapsed());
+                }
+            }
+
+            Ok::<(Vec<Duration>, Vec<Duration>), BenchError>((read_latencies, write_latencies))
+        }));
+    }
+
+    let mut read_latencies = Vec::with_capacity(config.workload.operations / 2);
+    let mut write_latencies = Vec::with_capacity(config.workload.operations / 2);
+    for handle in handles {
+        let (worker_read_latencies, worker_write_latencies) = handle.await??;
+        read_latencies.extend(worker_read_latencies);
+        write_latencies.extend(worker_write_latencies);
+    }
+
+    Ok(report_from_operation_latencies(
+        config.workload,
+        start_time.elapsed(),
+        read_latencies,
+        write_latencies,
     ))
 }
 
@@ -494,6 +577,29 @@ async fn preload_read_keys(
     Ok(())
 }
 
+async fn preload_mixed_keys(
+    cluster_config: &StaticClusterConfig,
+    config: &BenchmarkConfig,
+    preload_count: usize,
+) -> Result<(), BenchError> {
+    let mut worker = BenchmarkWorker::new(cluster_config.clone());
+
+    for key_index in 0..preload_count {
+        let command = ClientKvCommand {
+            client_id: config.client_id_base + 40_000_000,
+            sequence: key_index as u64 + 1,
+            op: ClientKvOp::Put {
+                key: make_key("mixed-key", key_index, config.workload.key_bytes),
+                value: make_value(key_index, config.workload.value_bytes),
+            },
+        };
+
+        worker.submit_command(command, config).await?;
+    }
+
+    Ok(())
+}
+
 fn operations_for_worker(
     total_operations: usize,
     worker_count: usize,
@@ -506,16 +612,34 @@ fn operations_for_worker(
     1 + (total_operations - 1 - worker_index) / worker_count
 }
 
-fn report_from_latencies(
+fn report_from_operation_latencies(
     workload: Workload,
     elapsed: Duration,
-    latencies: Vec<Duration>,
+    read_latencies: Vec<Duration>,
+    write_latencies: Vec<Duration>,
 ) -> BenchmarkReport {
+    let mut all_latencies = Vec::with_capacity(read_latencies.len() + write_latencies.len());
+    all_latencies.extend(read_latencies.iter().copied());
+    all_latencies.extend(write_latencies.iter().copied());
+
+    let read_latency = if read_latencies.is_empty() {
+        None
+    } else {
+        Some(LatencySummary::from_samples(&read_latencies))
+    };
+    let write_latency = if write_latencies.is_empty() {
+        None
+    } else {
+        Some(LatencySummary::from_samples(&write_latencies))
+    };
+
     BenchmarkReport {
         workload,
-        successful_operations: latencies.len(),
+        successful_operations: all_latencies.len(),
         elapsed,
-        latency: LatencySummary::from_samples(&latencies),
+        latency: LatencySummary::from_samples(&all_latencies),
+        read_latency,
+        write_latency,
     }
 }
 
@@ -683,6 +807,10 @@ mod tests {
             "linearizable-read".parse::<WorkloadKind>(),
             Ok(WorkloadKind::LinearizableReads)
         );
+        assert_eq!(
+            "mixed".parse::<WorkloadKind>(),
+            Ok(WorkloadKind::MixedReadWrite)
+        );
     }
 
     #[test]
@@ -721,5 +849,20 @@ mod tests {
 
         assert_eq!(total, 10);
         assert_eq!(operations_for_worker(2, 4, 3), 0);
+    }
+
+    #[test]
+    fn report_tracks_read_and_write_latency_breakdowns() {
+        let report = report_from_operation_latencies(
+            Workload::mixed_read_write(4, 2),
+            Duration::from_millis(10),
+            vec![Duration::from_micros(10), Duration::from_micros(20)],
+            vec![Duration::from_micros(30), Duration::from_micros(40)],
+        );
+
+        assert_eq!(report.successful_operations, 4);
+        assert_eq!(report.latency.count, 4);
+        assert_eq!(report.read_latency.expect("read summary").count, 2);
+        assert_eq!(report.write_latency.expect("write summary").count, 2);
     }
 }

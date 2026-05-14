@@ -17,10 +17,11 @@ use raft_transport::{
 use tonic::transport::Server;
 
 const DEFAULT_TICK_INTERVAL: Duration = Duration::from_millis(10);
+const DEFAULT_DRIVER_BATCH_SIZE: usize = 64;
 
 const USAGE: &str = "\
 Usage:
-  raftkvd --id <node-id> --peers <peers.toml path> --data-dir <directory> --listen <host:port> [--tick-ms <millis>]
+  raftkvd --id <node-id> --peers <peers.toml path> --data-dir <directory> --listen <host:port> [--tick-ms <millis>] [--driver-batch-size <n>]
 
 All four named arguments are required. The node's URI in peers.toml is the
 address that other peers will dial; --listen is the local bind address (often
@@ -34,6 +35,7 @@ struct RuntimeArgs {
     data_dir: PathBuf,
     listen_addr: SocketAddr,
     tick_interval: Duration,
+    driver_batch_size: usize,
 }
 
 #[derive(Debug)]
@@ -117,8 +119,9 @@ async fn run_server_until_shutdown() -> Result<(), ServerBootError> {
         .map_err(ServerBootError::Storage)?;
 
     let node_config = Config::new(parsed_args.node_id, peer_ids);
-    let server_config =
-        RaftKvServerConfig::new(node_config).with_tick_interval(parsed_args.tick_interval);
+    let server_config = RaftKvServerConfig::new(node_config)
+        .with_tick_interval(parsed_args.tick_interval)
+        .with_driver_batch_size(parsed_args.driver_batch_size);
 
     let SpawnedServer {
         server: raft_kv_server,
@@ -182,6 +185,7 @@ fn parse_args(
     let mut data_dir: Option<PathBuf> = None;
     let mut listen_addr: Option<SocketAddr> = None;
     let mut tick_interval: Duration = DEFAULT_TICK_INTERVAL;
+    let mut driver_batch_size: usize = DEFAULT_DRIVER_BATCH_SIZE;
 
     let mut iter = raw_arguments.into_iter();
     while let Some(raw_flag) = iter.next() {
@@ -227,6 +231,19 @@ fn parse_args(
                 })?;
                 tick_interval = Duration::from_millis(tick_millis);
             }
+            "--driver-batch-size" => {
+                let value_text = take_string_argument(&flag_text, iter.next())?;
+                driver_batch_size = value_text.parse::<usize>().map_err(|_| {
+                    ServerBootError::Usage(format!(
+                        "expected a positive integer driver batch size, got `{value_text}`"
+                    ))
+                })?;
+                if driver_batch_size == 0 {
+                    return Err(ServerBootError::Usage(
+                        "--driver-batch-size must be at least 1".to_owned(),
+                    ));
+                }
+            }
             "--help" | "-h" => {
                 return Err(ServerBootError::Usage(String::new()));
             }
@@ -252,6 +269,7 @@ fn parse_args(
         data_dir,
         listen_addr,
         tick_interval,
+        driver_batch_size,
     })
 }
 
