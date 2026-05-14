@@ -194,7 +194,6 @@ struct Driver {
     next_proposal_id: ProposalId,
     next_read_id: ReadId,
     request_receiver: mpsc::Receiver<DriverRequest>,
-    deferred_request: Option<DriverRequest>,
     tick_interval: Duration,
     route_get_through_read_index: bool,
     driver_batch_size: usize,
@@ -247,7 +246,6 @@ impl RaftKvServer {
             next_proposal_id: 1,
             next_read_id: 1,
             request_receiver,
-            deferred_request: None,
             tick_interval: config.tick_interval,
             route_get_through_read_index: config.route_get_through_read_index,
             driver_batch_size: config.driver_batch_size,
@@ -278,11 +276,6 @@ impl Driver {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
-            if let Some(request) = self.deferred_request.take() {
-                self.handle_request(request);
-                continue;
-            }
-
             tokio::select! {
                 _ = tick.tick() => {
                     let actions = self.node.tick();
@@ -297,23 +290,19 @@ impl Driver {
     }
 
     fn handle_request_batch(&mut self, first_request: DriverRequest) {
-        let mut actions: Vec<Action> = Vec::new();
+        let mut batched_actions: Vec<Action> = Vec::new();
+        let mut pending_peer_acks: Vec<oneshot::Sender<()>> = Vec::new();
 
-        let DriverRequest::ProposeCommand { command, reply } = first_request else {
-            self.handle_request(first_request);
-            return;
-        };
-
-        self.handle_propose_command(command, reply, &mut actions);
+        self.apply_request_to_batch(first_request, &mut batched_actions, &mut pending_peer_acks);
 
         for _ in 1..self.driver_batch_size {
             match self.request_receiver.try_recv() {
-                Ok(DriverRequest::ProposeCommand { command, reply }) => {
-                    self.handle_propose_command(command, reply, &mut actions);
-                }
-                Ok(request) => {
-                    self.deferred_request = Some(request);
-                    break;
+                Ok(next_request) => {
+                    self.apply_request_to_batch(
+                        next_request,
+                        &mut batched_actions,
+                        &mut pending_peer_acks,
+                    );
                 }
                 Err(mpsc::error::TryRecvError::Empty) => {
                     break;
@@ -324,22 +313,28 @@ impl Driver {
             }
         }
 
-        if !actions.is_empty() {
-            self.process_actions(actions);
+        if !batched_actions.is_empty() {
+            self.process_actions(batched_actions);
+        }
+
+        for ack in pending_peer_acks {
+            let _ = ack.send(());
         }
     }
 
-    fn handle_request(&mut self, request: DriverRequest) {
+    fn apply_request_to_batch(
+        &mut self,
+        request: DriverRequest,
+        actions: &mut Vec<Action>,
+        pending_peer_acks: &mut Vec<oneshot::Sender<()>>,
+    ) {
         match request {
             DriverRequest::Peer { envelope, ack } => {
-                let actions = self.node.step(envelope.message);
-                self.process_actions(actions);
-                let _ = ack.send(());
+                actions.extend(self.node.step(envelope.message));
+                pending_peer_acks.push(ack);
             }
             DriverRequest::ProposeCommand { command, reply } => {
-                let mut actions: Vec<Action> = Vec::new();
-                self.handle_propose_command(command, reply, &mut actions);
-                self.process_actions(actions);
+                self.handle_propose_command(command, reply, actions);
             }
             DriverRequest::ReadIndexGet { request, reply } => {
                 let read_id = self.next_read_id;
@@ -353,8 +348,7 @@ impl Driver {
                     },
                 );
 
-                let actions = self.node.step(Message::ReadIndexReq { id: read_id });
-                self.process_actions(actions);
+                actions.extend(self.node.step(Message::ReadIndexReq { id: read_id }));
             }
         }
     }

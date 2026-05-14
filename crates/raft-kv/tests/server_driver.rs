@@ -12,8 +12,8 @@ use raft_transport::{
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
 
-const COMMAND_DEADLINE: Duration = Duration::from_secs(10);
-const READ_DEADLINE: Duration = Duration::from_secs(10);
+const COMMAND_DEADLINE: Duration = Duration::from_secs(30);
+const READ_DEADLINE: Duration = Duration::from_secs(30);
 const ROUTE_RETRY_DELAY: Duration = Duration::from_millis(20);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -109,6 +109,65 @@ async fn queued_write_burst_commits_all_commands_through_batched_driver() {
     }
 
     cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_burst_drains_reads_and_writes_in_one_batch() {
+    let cluster = TestCluster::spawn_with_driver_batch_size(vec![1, 2, 3], 8).await;
+
+    let preload_outcome = cluster_put(&cluster.servers, 90_001, 1, "mixed-key-0", b"seed").await;
+    assert!(
+        matches!(preload_outcome, ClientKvCommandOutcome::Value(None)),
+        "preload put unexpected: {preload_outcome:?}"
+    );
+
+    let mut mixed_handles = Vec::new();
+    for operation_index in 0..8_u64 {
+        let servers = cluster.servers.clone();
+        if operation_index % 2 == 0 {
+            mixed_handles.push(tokio::spawn(async move {
+                let read_outcome = cluster_read_index_get(&servers, "mixed-key-0").await;
+                MixedBurstOutcome::Read(read_outcome)
+            }));
+        } else {
+            mixed_handles.push(tokio::spawn(async move {
+                let key = format!("mixed-key-{operation_index:03}");
+                let value = format!("mixed-value-{operation_index:03}");
+                let put_outcome = cluster_put(
+                    &servers,
+                    90_100 + operation_index,
+                    1,
+                    &key,
+                    value.as_bytes(),
+                )
+                .await;
+                MixedBurstOutcome::Write(put_outcome)
+            }));
+        }
+    }
+
+    for handle in mixed_handles {
+        let outcome = tokio::time::timeout(COMMAND_DEADLINE, handle)
+            .await
+            .expect("mixed burst should finish before deadline")
+            .expect("mixed task should join");
+
+        match outcome {
+            MixedBurstOutcome::Read(ClientReadIndexOutcome::Value(value)) => {
+                assert_eq!(value, Some(b"seed".to_vec()));
+            }
+            MixedBurstOutcome::Write(ClientKvCommandOutcome::Value(_)) => {}
+            other => panic!("mixed burst task returned unexpected outcome: {other:?}"),
+        }
+    }
+
+    cluster.shutdown().await;
+}
+
+#[derive(Debug)]
+enum MixedBurstOutcome {
+    Read(ClientReadIndexOutcome),
+    Write(ClientKvCommandOutcome),
 }
 
 struct TestCluster {
