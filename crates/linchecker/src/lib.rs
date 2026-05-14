@@ -4,6 +4,7 @@ pub mod brute_force;
 pub mod composition;
 pub mod history;
 pub mod models;
+pub mod recorder;
 pub mod viz;
 pub mod wgl;
 
@@ -13,6 +14,7 @@ pub use history::{
     history_from_json, history_to_json, HistoryOperation, Operation, OperationStatus,
 };
 pub use models::Model;
+pub use recorder::{HistoryRecorder, PendingOperation};
 pub use viz::{render_failure_svg, timeline_events, TimelineEvent};
 pub use wgl::{check as wgl_check, check_operations as wgl_check_operations, WglError};
 

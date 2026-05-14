@@ -13,6 +13,7 @@ tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "signal"
 tonic = "0.11"
 
 [dev-dependencies]
+linchecker = { path = "../linchecker" }
 raft-client = { path = "../raft-client" }
 raft-testutil = { path = "../raft-testutil" }
 tempfile = "=3.10.1"

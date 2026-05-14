@@ -642,6 +642,7 @@ version = "0.1.0"
 name = "raft-kv"
 version = "0.1.0"
 dependencies = [
+ "linchecker",
  "raft-client",
  "raft-core",
  "raft-storage",
