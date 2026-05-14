@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use raft_core::{ConfChangeSpec, Config, Configuration, NodeId};
@@ -10,7 +11,7 @@ use raft_transport::{
     GrpcPeerService, PeerAddress,
 };
 use tempfile::TempDir;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
 use tonic::transport::Server;
 
@@ -18,9 +19,11 @@ const PUTS_AND_GETS_PER_TEST: u64 = 30;
 const OPERATION_DEADLINE: Duration = Duration::from_secs(15);
 const CLIENT_RETRY_DELAY: Duration = Duration::from_millis(50);
 const SERVER_BOOT_DEADLINE: Duration = Duration::from_secs(5);
+static GRPC_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_node_grpc_cluster_serves_puts_and_consistent_reads() {
+    let _test_guard = grpc_test_lock().lock().await;
     let cluster = GrpcCluster::spawn(vec![1, 2, 3]).await;
 
     for sequence_index in 1..=PUTS_AND_GETS_PER_TEST {
@@ -64,6 +67,7 @@ async fn three_node_grpc_cluster_serves_puts_and_consistent_reads() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_node_grpc_cluster_caches_duplicate_sequence_through_real_wire() {
+    let _test_guard = grpc_test_lock().lock().await;
     let cluster = GrpcCluster::spawn(vec![1, 2, 3]).await;
 
     let first_put = retry_put(&cluster.peers, 9001, 1, "lock", b"first").await;
@@ -87,6 +91,10 @@ async fn three_node_grpc_cluster_caches_duplicate_sequence_through_real_wire() {
     }
 
     cluster.shutdown().await;
+}
+
+fn grpc_test_lock() -> &'static Mutex<()> {
+    GRPC_TEST_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 struct GrpcCluster {
@@ -268,9 +276,10 @@ async fn retry_put(
     let mut peer_index: usize = 0;
 
     loop {
-        if Instant::now() >= deadline {
-            panic!("retry_put exhausted deadline for key {key}");
-        }
+        let remaining = remaining_before(
+            deadline,
+            format!("retry_put exhausted deadline for key {key}"),
+        );
 
         let peer = &peers[peer_index];
         let mut client = match GrpcKvClient::connect(peer.uri.clone()).await {
@@ -282,13 +291,13 @@ async fn retry_put(
             }
         };
 
-        match client.send_command(command.clone()).await {
-            Ok(ClientKvCommandOutcome::NotLeader { leader_id }) => {
+        match tokio::time::timeout(remaining, client.send_command(command.clone())).await {
+            Ok(Ok(ClientKvCommandOutcome::NotLeader { leader_id })) => {
                 peer_index = follow_leader_hint(peers, leader_id, peer_index);
                 tokio::time::sleep(CLIENT_RETRY_DELAY).await;
             }
-            Ok(outcome) => return outcome,
-            Err(_) => {
+            Ok(Ok(outcome)) => return outcome,
+            Ok(Err(_)) | Err(_) => {
                 peer_index = (peer_index + 1) % peers.len();
                 tokio::time::sleep(CLIENT_RETRY_DELAY).await;
             }
@@ -306,9 +315,10 @@ async fn retry_read_index_get(peers: &[PeerAddress], key: &str) -> ClientReadInd
     let mut peer_index: usize = 0;
 
     loop {
-        if Instant::now() >= deadline {
-            panic!("retry_read_index_get exhausted deadline for key {key}");
-        }
+        let remaining = remaining_before(
+            deadline,
+            format!("retry_read_index_get exhausted deadline for key {key}"),
+        );
 
         let peer = &peers[peer_index];
         let mut client = match GrpcKvClient::connect(peer.uri.clone()).await {
@@ -320,18 +330,32 @@ async fn retry_read_index_get(peers: &[PeerAddress], key: &str) -> ClientReadInd
             }
         };
 
-        match client.send_read_index_get(request_template.clone()).await {
-            Ok(ClientReadIndexOutcome::NotLeader { leader_id }) => {
+        match tokio::time::timeout(
+            remaining,
+            client.send_read_index_get(request_template.clone()),
+        )
+        .await
+        {
+            Ok(Ok(ClientReadIndexOutcome::NotLeader { leader_id })) => {
                 peer_index = follow_leader_hint(peers, leader_id, peer_index);
                 tokio::time::sleep(CLIENT_RETRY_DELAY).await;
             }
-            Ok(outcome) => return outcome,
-            Err(_) => {
+            Ok(Ok(outcome)) => return outcome,
+            Ok(Err(_)) | Err(_) => {
                 peer_index = (peer_index + 1) % peers.len();
                 tokio::time::sleep(CLIENT_RETRY_DELAY).await;
             }
         }
     }
+}
+
+fn remaining_before(deadline: Instant, timeout_message: String) -> Duration {
+    let now = Instant::now();
+    if now >= deadline {
+        panic!("{timeout_message}");
+    }
+
+    deadline.saturating_duration_since(now)
 }
 
 fn follow_leader_hint(
@@ -360,9 +384,11 @@ async fn retry_propose_conf_change(
     let mut peer_index = 0;
 
     loop {
-        if Instant::now() >= deadline {
-            panic!("retry_propose_conf_change exhausted deadline");
-        }
+        let remaining = remaining_before(
+            deadline,
+            "retry_propose_conf_change exhausted deadline".to_owned(),
+        );
+
         let peer = &peers[peer_index];
         let mut client = match GrpcKvClient::connect(peer.uri.clone()).await {
             Ok(connected) => connected,
@@ -372,13 +398,15 @@ async fn retry_propose_conf_change(
                 continue;
             }
         };
-        match client.send_propose_conf_change(proposal.clone()).await {
-            Ok(ClientConfChangeOutcome::NotLeader { leader_id }) => {
+        match tokio::time::timeout(remaining, client.send_propose_conf_change(proposal.clone()))
+            .await
+        {
+            Ok(Ok(ClientConfChangeOutcome::NotLeader { leader_id })) => {
                 peer_index = follow_leader_hint(peers, leader_id, peer_index);
                 tokio::time::sleep(CLIENT_RETRY_DELAY).await;
             }
-            Ok(outcome) => return outcome,
-            Err(_) => {
+            Ok(Ok(outcome)) => return outcome,
+            Ok(Err(_)) | Err(_) => {
                 peer_index = (peer_index + 1) % peers.len();
                 tokio::time::sleep(CLIENT_RETRY_DELAY).await;
             }
@@ -395,33 +423,38 @@ async fn wait_for_learner_configuration_snapshot(
     let mut peer_index = 0;
     let mut last_snapshot: Option<raft_transport::ClusterConfigurationSnapshot> = None;
     loop {
-        if Instant::now() >= deadline {
-            panic!(
+        let remaining = remaining_before(
+            deadline,
+            format!(
                 "wait_for_learner_configuration_snapshot exhausted deadline; last snapshot: {last_snapshot:?}"
-            );
-        }
+            ),
+        );
+
         let peer = &peers[peer_index];
         match GrpcKvClient::connect(peer.uri.clone()).await {
-            Ok(mut client) => match client.get_configuration().await {
-                Ok(snapshot) => {
-                    let learner_present = snapshot.learners.contains(&learner_id);
-                    let address_present = snapshot.addresses.get(&learner_id).map(String::as_str)
-                        == Some(learner_address);
-                    let single_config = snapshot.voters_outgoing.is_empty();
+            Ok(mut client) => {
+                match tokio::time::timeout(remaining, client.get_configuration()).await {
+                    Ok(Ok(snapshot)) => {
+                        let learner_present = snapshot.learners.contains(&learner_id);
+                        let address_present =
+                            snapshot.addresses.get(&learner_id).map(String::as_str)
+                                == Some(learner_address);
+                        let single_config = snapshot.voters_outgoing.is_empty();
 
-                    if learner_present && address_present && single_config {
-                        return snapshot;
+                        if learner_present && address_present && single_config {
+                            return snapshot;
+                        }
+
+                        last_snapshot = Some(snapshot);
+                        peer_index = (peer_index + 1) % peers.len();
+                        tokio::time::sleep(CLIENT_RETRY_DELAY).await;
                     }
-
-                    last_snapshot = Some(snapshot);
-                    peer_index = (peer_index + 1) % peers.len();
-                    tokio::time::sleep(CLIENT_RETRY_DELAY).await;
+                    Ok(Err(_)) | Err(_) => {
+                        peer_index = (peer_index + 1) % peers.len();
+                        tokio::time::sleep(CLIENT_RETRY_DELAY).await;
+                    }
                 }
-                Err(_) => {
-                    peer_index = (peer_index + 1) % peers.len();
-                    tokio::time::sleep(CLIENT_RETRY_DELAY).await;
-                }
-            },
+            }
             Err(_) => {
                 peer_index = (peer_index + 1) % peers.len();
                 tokio::time::sleep(CLIENT_RETRY_DELAY).await;
@@ -432,6 +465,7 @@ async fn wait_for_learner_configuration_snapshot(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn grpc_propose_conf_change_admits_a_new_learner_over_the_wire() {
+    let _test_guard = grpc_test_lock().lock().await;
     let cluster = GrpcCluster::spawn(vec![1, 2, 3]).await;
 
     // The committee starts as voters {1, 2, 3}. Admit node 99 as a learner
