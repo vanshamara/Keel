@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use raft_core::{Config, Configuration, NodeId};
@@ -9,13 +9,16 @@ use raft_transport::{
     ClientKvCommand, ClientKvCommandOutcome, ClientKvOp, KvCommandHandler, PeerMessageHandler,
 };
 use tempfile::TempDir;
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 const OPERATION_DEADLINE: Duration = Duration::from_secs(10);
 const ROUTE_RETRY_DELAY: Duration = Duration::from_millis(20);
+static ROUTER_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn command_get_returns_value_when_routed_through_read_index() {
+    let _test_guard = router_test_lock().lock().await;
     let cluster = TestCluster::spawn_with_router_enabled(vec![1, 2, 3], true).await;
 
     let put_outcome = cluster_put(&cluster.servers, 11, 1, "color", b"green").await;
@@ -39,6 +42,7 @@ async fn command_get_returns_value_when_routed_through_read_index() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn command_get_returns_value_when_routed_through_raft_log_baseline() {
+    let _test_guard = router_test_lock().lock().await;
     let cluster = TestCluster::spawn_with_router_enabled(vec![1, 2, 3], false).await;
 
     let put_outcome = cluster_put(&cluster.servers, 21, 1, "color", b"blue").await;
@@ -62,6 +66,7 @@ async fn command_get_returns_value_when_routed_through_raft_log_baseline() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn command_get_does_not_consume_a_client_sequence_when_routed_through_read_index() {
+    let _test_guard = router_test_lock().lock().await;
     let cluster = TestCluster::spawn_with_router_enabled(vec![1, 2, 3], true).await;
 
     let put_outcome = cluster_put(&cluster.servers, 33, 1, "counter", b"one").await;
@@ -89,6 +94,10 @@ async fn command_get_does_not_consume_a_client_sequence_when_routed_through_read
     );
 
     cluster.shutdown().await;
+}
+
+fn router_test_lock() -> &'static Mutex<()> {
+    ROUTER_TEST_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 struct TestCluster {
@@ -224,10 +233,24 @@ async fn submit_command_with_retry(
 
     loop {
         let target_server = &servers[target_index];
-        let outcome = target_server
-            .handle_command(command.clone())
-            .await
-            .expect("driver should respond to client command");
+        let now = Instant::now();
+        if now >= deadline {
+            panic!("cluster command did not finish before deadline");
+        }
+
+        let remaining = deadline.saturating_duration_since(now);
+        let outcome =
+            match tokio::time::timeout(remaining, target_server.handle_command(command.clone()))
+                .await
+            {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(error)) => {
+                    panic!("driver returned an error to client command: {error:?}");
+                }
+                Err(_) => {
+                    panic!("cluster command timed out while waiting for driver reply");
+                }
+            };
 
         match outcome {
             ClientKvCommandOutcome::NotLeader { leader_id } => {
