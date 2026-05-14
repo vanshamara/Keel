@@ -629,6 +629,10 @@ dependencies = [
 [[package]]
 name = "raft-bench"
 version = "0.1.0"
+dependencies = [
+ "raft-transport",
+ "tokio",
+]
 
 [[package]]
 name = "raft-client"

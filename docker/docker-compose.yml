@@ -36,9 +36,6 @@ services:
 
   keel-node2:
     image: keel-raftkv:latest
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
     container_name: keel-node2
     hostname: keel-node2
     networks:
@@ -61,9 +58,6 @@ services:
 
   keel-node3:
     image: keel-raftkv:latest
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
     container_name: keel-node3
     hostname: keel-node3
     networks:
@@ -86,9 +80,6 @@ services:
 
   keel-node4:
     image: keel-raftkv:latest
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
     container_name: keel-node4
     hostname: keel-node4
     networks:
@@ -111,9 +102,6 @@ services:
 
   keel-node5:
     image: keel-raftkv:latest
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
     container_name: keel-node5
     hostname: keel-node5
     networks:

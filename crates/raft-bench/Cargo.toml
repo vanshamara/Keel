@@ -6,4 +6,5 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-
+raft-transport = { path = "../raft-transport" }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }
