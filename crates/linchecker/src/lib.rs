@@ -1,14 +1,17 @@
 #![forbid(unsafe_code)]
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Operation<I, O> {
-    pub id: u64,
-    pub client_id: u64,
-    pub call_ts: u64,
-    pub return_ts: u64,
-    pub input: I,
-    pub output: O,
-}
+pub mod brute_force;
+pub mod composition;
+pub mod history;
+pub mod models;
+pub mod viz;
+pub mod wgl;
+
+pub use brute_force::{brute_force_check, brute_force_check_history};
+pub use history::{
+    history_from_json, history_to_json, HistoryOperation, Operation, OperationStatus,
+};
+pub use models::Model;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Verdict {
@@ -16,97 +19,11 @@ pub enum Verdict {
     NotLinearizable,
 }
 
-pub trait Model {
-    type State: Clone + Eq;
-    type Input: Clone;
-    type Output: Clone + Eq;
-
-    fn initial_state(&self) -> Self::State;
-    fn step(&self, state: &Self::State, input: &Self::Input) -> (Self::State, Self::Output);
-}
-
-pub fn brute_force_check<M>(model: &M, history: &[Operation<M::Input, M::Output>]) -> Verdict
-where
-    M: Model,
-{
-    let mut used = vec![false; history.len()];
-    if search(model, history, &mut used, &model.initial_state(), 0) {
-        Verdict::Linearizable
-    } else {
-        Verdict::NotLinearizable
-    }
-}
-
-fn search<M>(
-    model: &M,
-    history: &[Operation<M::Input, M::Output>],
-    used: &mut [bool],
-    state: &M::State,
-    depth: usize,
-) -> bool
-where
-    M: Model,
-{
-    if depth == history.len() {
-        return true;
-    }
-
-    for (index, operation) in history.iter().enumerate() {
-        if used[index] || !predecessors_used(history, used, index) {
-            continue;
-        }
-
-        let (next_state, output) = model.step(state, &operation.input);
-        if output != operation.output {
-            continue;
-        }
-
-        used[index] = true;
-        if search(model, history, used, &next_state, depth + 1) {
-            return true;
-        }
-        used[index] = false;
-    }
-
-    false
-}
-
-fn predecessors_used<I, O>(history: &[Operation<I, O>], used: &[bool], index: usize) -> bool {
-    let operation = &history[index];
-    history.iter().enumerate().all(|(other_index, other)| {
-        used[other_index] || other.return_ts >= operation.call_ts || other_index == index
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[derive(Clone, Debug)]
-    struct Register;
-
-    impl Model for Register {
-        type State = i32;
-        type Input = RegisterInput;
-        type Output = i32;
-
-        fn initial_state(&self) -> Self::State {
-            0
-        }
-
-        fn step(&self, state: &Self::State, input: &Self::Input) -> (Self::State, Self::Output) {
-            match input {
-                RegisterInput::Read => (*state, *state),
-                RegisterInput::Write(value) => (*value, *value),
-            }
-        }
-    }
-
-    #[derive(Clone, Debug)]
-    enum RegisterInput {
-        Read,
-        Write(i32),
-    }
+    use crate::composition::group_by_key;
+    use crate::models::{KvInput, KvModel, KvOutput, Register, RegisterInput};
 
     #[test]
     fn brute_force_accepts_linearizable_history() {
@@ -116,7 +33,7 @@ mod tests {
                 client_id: 1,
                 call_ts: 1,
                 return_ts: 2,
-                input: RegisterInput::Write(5),
+                input: RegisterInput::Write { value: 5 },
                 output: 5,
             },
             Operation {
@@ -143,7 +60,7 @@ mod tests {
                 client_id: 1,
                 call_ts: 1,
                 return_ts: 2,
-                input: RegisterInput::Write(5),
+                input: RegisterInput::Write { value: 5 },
                 output: 5,
             },
             Operation {
@@ -160,5 +77,140 @@ mod tests {
             brute_force_check(&Register, &history),
             Verdict::NotLinearizable
         );
+    }
+
+    #[test]
+    fn crashed_operation_may_take_effect_without_returning() {
+        let history = vec![
+            HistoryOperation::crashed(1, 1, 1, RegisterInput::Write { value: 5 }),
+            HistoryOperation::returned(2, 2, 3, 4, RegisterInput::Read, 5),
+        ];
+
+        assert_eq!(
+            brute_force_check_history(&Register, &history),
+            Verdict::Linearizable
+        );
+    }
+
+    #[test]
+    fn crashed_operation_may_be_ignored() {
+        let history = vec![
+            HistoryOperation::crashed(1, 1, 1, RegisterInput::Write { value: 5 }),
+            HistoryOperation::returned(2, 2, 3, 4, RegisterInput::Read, 0),
+        ];
+
+        assert_eq!(
+            brute_force_check_history(&Register, &history),
+            Verdict::Linearizable
+        );
+    }
+
+    #[test]
+    fn kv_model_accepts_single_key_history() {
+        let history = vec![
+            Operation {
+                id: 1,
+                client_id: 1,
+                call_ts: 1,
+                return_ts: 2,
+                input: KvInput::Put {
+                    key: "color".to_owned(),
+                    value: b"blue".to_vec(),
+                },
+                output: KvOutput::PreviousValue { previous: None },
+            },
+            Operation {
+                id: 2,
+                client_id: 2,
+                call_ts: 3,
+                return_ts: 4,
+                input: KvInput::CompareAndSwap {
+                    key: "color".to_owned(),
+                    expected: Some(b"blue".to_vec()),
+                    value: b"green".to_vec(),
+                },
+                output: KvOutput::CompareAndSwap {
+                    applied: true,
+                    previous: Some(b"blue".to_vec()),
+                },
+            },
+            Operation {
+                id: 3,
+                client_id: 3,
+                call_ts: 5,
+                return_ts: 6,
+                input: KvInput::Get {
+                    key: "color".to_owned(),
+                },
+                output: KvOutput::Value {
+                    value: Some(b"green".to_vec()),
+                },
+            },
+        ];
+
+        assert_eq!(brute_force_check(&KvModel, &history), Verdict::Linearizable);
+    }
+
+    #[test]
+    fn json_history_round_trips_kv_operations() {
+        let history = vec![
+            HistoryOperation::returned(
+                1,
+                7,
+                10,
+                20,
+                KvInput::Put {
+                    key: "fruit".to_owned(),
+                    value: b"pear".to_vec(),
+                },
+                KvOutput::PreviousValue { previous: None },
+            ),
+            HistoryOperation::crashed(
+                2,
+                8,
+                30,
+                KvInput::Delete {
+                    key: "fruit".to_owned(),
+                },
+            ),
+        ];
+
+        let encoded = history_to_json(&history).expect("history should encode as json");
+        let decoded: Vec<HistoryOperation<KvInput, KvOutput>> =
+            history_from_json(&encoded).expect("history should decode from json");
+
+        assert_eq!(decoded, history);
+    }
+
+    #[test]
+    fn composition_groups_kv_operations_by_key() {
+        let history = vec![
+            HistoryOperation::returned(
+                1,
+                1,
+                1,
+                2,
+                KvInput::Put {
+                    key: "a".to_owned(),
+                    value: vec![1],
+                },
+                KvOutput::PreviousValue { previous: None },
+            ),
+            HistoryOperation::returned(
+                2,
+                1,
+                3,
+                4,
+                KvInput::Get {
+                    key: "b".to_owned(),
+                },
+                KvOutput::Value { value: None },
+            ),
+        ];
+
+        let grouped_history = group_by_key(&history);
+
+        assert_eq!(grouped_history.get("a").expect("key a").len(), 1);
+        assert_eq!(grouped_history.get("b").expect("key b").len(), 1);
     }
 }
