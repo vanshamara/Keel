@@ -345,21 +345,24 @@ pub fn decode_record(bytes: &[u8]) -> Result<RaftStorageRecord, RaftStorageCodec
 }
 
 fn replay_wal(wal: &Wal) -> Result<RecoveredRaftState, RaftStorageError> {
-    replay_wal_after_snapshot(wal, None)
+    let mut recovered = RecoveredRaftState::default();
+
+    for wal_record in wal.records() {
+        let record = decode_record(&wal_record.data)?;
+        apply_record(&mut recovered, record)?;
+    }
+
+    Ok(recovered)
 }
 
 fn replay_wal_after_snapshot(
     wal: &Wal,
     snapshot: Option<Snapshot>,
 ) -> Result<RecoveredRaftState, RaftStorageError> {
-    let mut recovered = RecoveredRaftState {
-        snapshot,
-        ..RecoveredRaftState::default()
-    };
+    let mut recovered = replay_wal(wal)?;
 
-    for wal_record in wal.records() {
-        let record = decode_record(&wal_record.data)?;
-        apply_record(&mut recovered, record)?;
+    if let Some(snapshot) = snapshot {
+        install_snapshot(&mut recovered, snapshot);
     }
 
     Ok(recovered)
@@ -436,10 +439,20 @@ fn apply_truncate_log(recovered: &mut RecoveredRaftState, from: LogIndex) {
 
 fn install_snapshot(recovered: &mut RecoveredRaftState, snapshot: Snapshot) {
     let last_included_index = snapshot.metadata.last_included_index;
+    let last_included_term = snapshot.metadata.last_included_term;
+    let suffix_matches_snapshot_boundary =
+        term_at(recovered, last_included_index) == Some(last_included_term);
 
-    recovered
-        .log
-        .retain(|entry| entry.index > last_included_index);
+    if suffix_matches_snapshot_boundary {
+        recovered
+            .log
+            .retain(|entry| entry.index > last_included_index);
+    } else {
+        recovered.log.clear();
+    }
+    if recovered.hard_state.commit_index < last_included_index {
+        recovered.hard_state.commit_index = last_included_index;
+    }
     recovered.snapshot = Some(snapshot);
 }
 
@@ -453,6 +466,22 @@ fn snapshot_index(recovered: &RecoveredRaftState) -> LogIndex {
 
 fn last_recovered_log_index(recovered: &RecoveredRaftState) -> LogIndex {
     snapshot_index(recovered) + recovered.log.len() as u64
+}
+
+fn term_at(recovered: &RecoveredRaftState, index: LogIndex) -> Option<u64> {
+    if index == 0 {
+        return Some(0);
+    }
+    if let Some(snapshot) = &recovered.snapshot {
+        if snapshot.metadata.last_included_index == index {
+            return Some(snapshot.metadata.last_included_term);
+        }
+    }
+    recovered
+        .log
+        .iter()
+        .find(|entry| entry.index == index)
+        .map(|entry| entry.term)
 }
 
 fn write_hard_state(output: &mut Vec<u8>, hard_state: &HardState) {
@@ -955,6 +984,115 @@ mod tests {
                 kind: EntryKind::Command(b"set b".to_vec()),
             }]
         );
+
+        remove_test_file(&wal_path);
+        remove_test_directory(&snapshot_path);
+    }
+
+    #[test]
+    fn storage_discards_suffix_when_snapshot_boundary_term_mismatches() {
+        let wal_path = test_path("snapshot_mismatch");
+        let snapshot_path = test_directory("snapshot_mismatch");
+        let mut storage =
+            RaftStorage::open_with_snapshot_dir(&wal_path, &snapshot_path).expect("storage opens");
+
+        storage
+            .append_log(vec![
+                LogEntry {
+                    index: 1,
+                    term: 1,
+                    kind: EntryKind::Noop,
+                },
+                LogEntry {
+                    index: 2,
+                    term: 1,
+                    kind: EntryKind::Command(b"old".to_vec()),
+                },
+                LogEntry {
+                    index: 3,
+                    term: 2,
+                    kind: EntryKind::Command(b"diverged".to_vec()),
+                },
+            ])
+            .expect("append should succeed");
+        storage
+            .persist_hard_state(HardState {
+                current_term: 2,
+                voted_for: Some(1),
+                commit_index: 1,
+            })
+            .expect("hard state persist should succeed");
+        storage
+            .save_snapshot(Snapshot::new(
+                SnapshotMetadata {
+                    last_included_index: 2,
+                    last_included_term: 9,
+                    configuration: Configuration::single([1]),
+                    addresses: std::collections::BTreeMap::new(),
+                },
+                b"new snapshot".to_vec(),
+            ))
+            .expect("snapshot should save");
+        storage.sync().expect("sync should succeed");
+        drop(storage);
+
+        let reopened_storage = RaftStorage::open_with_snapshot_dir(&wal_path, &snapshot_path)
+            .expect("storage should reopen");
+
+        assert_eq!(reopened_storage.recovered().log, Vec::new());
+        assert_eq!(reopened_storage.recovered().hard_state.commit_index, 2);
+
+        remove_test_file(&wal_path);
+        remove_test_directory(&snapshot_path);
+    }
+
+    #[test]
+    fn storage_advances_commit_index_to_recovered_snapshot_boundary() {
+        let wal_path = test_path("snapshot_commit_boundary");
+        let snapshot_path = test_directory("snapshot_commit_boundary");
+        let mut storage =
+            RaftStorage::open_with_snapshot_dir(&wal_path, &snapshot_path).expect("storage opens");
+
+        storage
+            .append_log(vec![
+                LogEntry {
+                    index: 1,
+                    term: 1,
+                    kind: EntryKind::Noop,
+                },
+                LogEntry {
+                    index: 2,
+                    term: 1,
+                    kind: EntryKind::Command(b"in snapshot".to_vec()),
+                },
+            ])
+            .expect("append should succeed");
+        storage
+            .persist_hard_state(HardState {
+                current_term: 1,
+                voted_for: Some(1),
+                commit_index: 1,
+            })
+            .expect("hard state persist should succeed");
+        storage
+            .save_snapshot(Snapshot::new(
+                SnapshotMetadata {
+                    last_included_index: 2,
+                    last_included_term: 1,
+                    configuration: Configuration::single([1]),
+                    addresses: std::collections::BTreeMap::new(),
+                },
+                b"kv snapshot".to_vec(),
+            ))
+            .expect("snapshot should save");
+        storage.sync().expect("sync should succeed");
+        drop(storage);
+
+        let reopened_storage = RaftStorage::open_with_snapshot_dir(&wal_path, &snapshot_path)
+            .expect("storage should reopen");
+
+        assert_eq!(reopened_storage.recovered().hard_state.commit_index, 2);
+        assert_eq!(reopened_storage.recovered().log, Vec::new());
 
         remove_test_file(&wal_path);
         remove_test_directory(&snapshot_path);

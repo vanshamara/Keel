@@ -135,8 +135,8 @@ drops outboxes for removed members.
 The WAL uses length-prefixed, CRC32-framed records. On open, a partial or
 corrupt final record is truncated. A corrupt middle record is rejected.
 
-Hard state lives in `redb`. Snapshots are written through a temp file and then
-renamed into place.
+Hard state is stored in the Raft WAL. Snapshots are written through a temp file
+and then renamed into place.
 
 Startup recovery loads:
 

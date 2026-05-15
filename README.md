@@ -21,7 +21,7 @@ the right way.
   wall clock. `Node::step` and `Node::tick` return actions for the driver.
 - `raft-kv`: KV state machine, server, CLI, deduplication, snapshots, and
   recovery.
-- `raft-storage`: CRC32-framed WAL, redb hard state, atomic snapshot blobs, and
+- `raft-storage`: CRC32-framed WAL, hard-state records, atomic snapshot blobs, and
   restart replay.
 - `raft-transport`: tonic gRPC peer and client services, `peers.toml`
   bootstrap, config-change RPCs, and chaos policies for tests.

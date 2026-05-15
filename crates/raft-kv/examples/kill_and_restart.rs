@@ -61,7 +61,7 @@ struct DemoRuntime {
 impl DemoRuntime {
     fn start(path: PathBuf, config: Config, configuration: Configuration) -> Self {
         Self {
-            storage: RaftStorage::open(&path).expect("storage should open"),
+            storage: RaftStorage::open(path).expect("storage should open"),
             node: Node::new(config, configuration),
             state_machine: KvStateMachine::new(),
             next_proposal_id: 1,
@@ -69,7 +69,7 @@ impl DemoRuntime {
     }
 
     fn restart(path: PathBuf, config: Config, configuration: Configuration) -> Self {
-        let storage = RaftStorage::open(&path).expect("storage should reopen");
+        let storage = RaftStorage::open(path).expect("storage should reopen");
         let recovered = storage.recovered().clone();
         let node = Node::restore(
             config,

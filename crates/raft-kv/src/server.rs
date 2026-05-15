@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use raft_core::{
     Action, ConfChangeSpec, Config, Configuration, EntryKind, LogIndex, Message, Node, NodeId,
-    ProposalId, ProposalResult, ReadId, ReadIndexResult, RestoreError, Snapshot,
+    ProposalId, ProposalResult, ReadId, ReadIndexResult, RestoreError,
 };
 use raft_storage::raft::{RaftStorage, RaftStorageError};
 use raft_transport::{
@@ -355,17 +355,26 @@ impl Driver {
             tokio::select! {
                 _ = tick.tick() => {
                     let actions = self.node.tick();
-                    self.process_actions(actions);
+                    if let Err(error) = self.process_actions(actions) {
+                        eprintln!("raft-kv server: fatal storage failure: {error}");
+                        break;
+                    }
                 }
                 received = self.request_receiver.recv() => {
                     let Some(request) = received else { break };
-                    self.handle_request_batch(request);
+                    if let Err(error) = self.handle_request_batch(request) {
+                        eprintln!("raft-kv server: fatal storage failure: {error}");
+                        break;
+                    }
                 }
             }
         }
     }
 
-    fn handle_request_batch(&mut self, first_request: DriverRequest) {
+    fn handle_request_batch(
+        &mut self,
+        first_request: DriverRequest,
+    ) -> Result<(), RaftStorageError> {
         let mut batched_actions: Vec<Action> = Vec::new();
         let mut pending_peer_acks: Vec<oneshot::Sender<()>> = Vec::new();
 
@@ -390,12 +399,14 @@ impl Driver {
         }
 
         if !batched_actions.is_empty() {
-            self.process_actions(batched_actions);
+            self.process_actions(batched_actions)?;
         }
 
         for ack in pending_peer_acks {
             let _ = ack.send(());
         }
+
+        Ok(())
     }
 
     fn apply_request_to_batch(
@@ -491,13 +502,17 @@ impl Driver {
         }));
     }
 
-    fn process_actions(&mut self, actions: Vec<Action>) {
+    fn process_actions(&mut self, actions: Vec<Action>) -> Result<(), RaftStorageError> {
         let mut outbound_envelopes: Vec<PeerEnvelope> = Vec::new();
         let mut applied_results_this_batch: BTreeMap<LogIndex, Result<KvResult, KvError>> =
             BTreeMap::new();
-        let mut snapshot_to_restore: Option<Snapshot> = None;
         let mut proposal_notifications: Vec<(ProposalId, ProposalResult)> = Vec::new();
         let mut read_notifications: Vec<(ReadId, ReadIndexResult)> = Vec::new();
+
+        self.storage.apply_actions(actions.iter())?;
+        if self.storage.needs_sync() {
+            self.storage.sync()?;
+        }
 
         for action in &actions {
             match action {
@@ -527,7 +542,21 @@ impl Driver {
                     EntryKind::Noop => {}
                 },
                 Action::InstallSnapshot { snapshot } => {
-                    snapshot_to_restore = Some(snapshot.clone());
+                    match KvStateMachine::restore_snapshot(&snapshot.data) {
+                        Ok(restored_state_machine) => {
+                            self.state_machine = restored_state_machine;
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "raft-kv server: failed to restore KV state from installed snapshot: {error:?}"
+                            );
+                        }
+                    }
+                    for (peer_id, address) in &snapshot.metadata.addresses {
+                        self.peer_addresses
+                            .entry(*peer_id)
+                            .or_insert_with(|| address.clone());
+                    }
                 }
                 Action::NotifyProposal { id, result } => {
                     proposal_notifications.push((*id, result.clone()));
@@ -539,40 +568,6 @@ impl Driver {
                 | Action::AppendLog { .. }
                 | Action::TruncateLog { .. }
                 | Action::ResetElectionTimer { .. } => {}
-            }
-        }
-
-        if let Some(snapshot) = &snapshot_to_restore {
-            match KvStateMachine::restore_snapshot(&snapshot.data) {
-                Ok(restored_state_machine) => {
-                    self.state_machine = restored_state_machine;
-                }
-                Err(error) => {
-                    eprintln!(
-                        "raft-kv server: failed to restore KV state from installed snapshot: {error:?}"
-                    );
-                }
-            }
-            // Merge the snapshot's address book into the driver's view so
-            // peers admitted at runtime (whose `ConfChange` entries the
-            // sender already compacted away) remain reachable from this
-            // node. Snapshot addresses do not override bootstrap entries
-            // for nodes that are still part of the configuration —
-            // operator-supplied `peers.toml` values stay authoritative for
-            // initial members.
-            for (peer_id, address) in &snapshot.metadata.addresses {
-                self.peer_addresses
-                    .entry(*peer_id)
-                    .or_insert_with(|| address.clone());
-            }
-        }
-
-        if let Err(error) = self.storage.apply_actions(actions.iter()) {
-            eprintln!("raft-kv server: storage write failed: {error}");
-        }
-        if self.storage.needs_sync() {
-            if let Err(error) = self.storage.sync() {
-                eprintln!("raft-kv server: storage sync failed: {error}");
             }
         }
 
@@ -658,6 +653,8 @@ impl Driver {
                 }
             }
         }
+
+        Ok(())
     }
 
     /// Apply a committed `ConfChange` payload to the driver-level state: the
