@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-indexmap = "=2.2.6"
+indexmap = "=2.14.0"
 prost = "0.12"
 raft-core = { path = "../raft-core" }
 serde = { version = "1", features = ["derive"] }
