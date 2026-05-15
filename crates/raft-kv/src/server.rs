@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +18,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tonic::Status;
 
-use crate::{decode_command, encode_command, KvCommand, KvError, KvOp, KvResult, KvStateMachine};
+use crate::{
+    decode_command, encode_command, KvCommand, KvError, KvOp, KvResult, KvSnapshotError,
+    KvStateMachine,
+};
 
 const DEFAULT_TICK_INTERVAL: Duration = Duration::from_millis(10);
 const DEFAULT_INBOX_CAPACITY: usize = 1024;
@@ -217,6 +221,40 @@ struct PendingRead {
     reply: PendingReadReply,
 }
 
+#[derive(Debug)]
+enum DriverError {
+    Storage(RaftStorageError),
+    SnapshotRestore(KvSnapshotError),
+}
+
+impl fmt::Display for DriverError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DriverError::Storage(error) => write!(formatter, "{error}"),
+            DriverError::SnapshotRestore(error) => {
+                write!(
+                    formatter,
+                    "failed to restore installed KV snapshot: {error:?}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for DriverError {}
+
+impl From<RaftStorageError> for DriverError {
+    fn from(error: RaftStorageError) -> Self {
+        DriverError::Storage(error)
+    }
+}
+
+impl From<KvSnapshotError> for DriverError {
+    fn from(error: KvSnapshotError) -> Self {
+        DriverError::SnapshotRestore(error)
+    }
+}
+
 struct Driver {
     node: Node,
     state_machine: KvStateMachine,
@@ -371,10 +409,7 @@ impl Driver {
         }
     }
 
-    fn handle_request_batch(
-        &mut self,
-        first_request: DriverRequest,
-    ) -> Result<(), RaftStorageError> {
+    fn handle_request_batch(&mut self, first_request: DriverRequest) -> Result<(), DriverError> {
         let mut batched_actions: Vec<Action> = Vec::new();
         let mut pending_peer_acks: Vec<oneshot::Sender<()>> = Vec::new();
 
@@ -502,12 +537,22 @@ impl Driver {
         }));
     }
 
-    fn process_actions(&mut self, actions: Vec<Action>) -> Result<(), RaftStorageError> {
+    fn process_actions(&mut self, actions: Vec<Action>) -> Result<(), DriverError> {
         let mut outbound_envelopes: Vec<PeerEnvelope> = Vec::new();
         let mut applied_results_this_batch: BTreeMap<LogIndex, Result<KvResult, KvError>> =
             BTreeMap::new();
         let mut proposal_notifications: Vec<(ProposalId, ProposalResult)> = Vec::new();
         let mut read_notifications: Vec<(ReadId, ReadIndexResult)> = Vec::new();
+        let mut restored_snapshots: VecDeque<(KvStateMachine, BTreeMap<NodeId, String>)> =
+            VecDeque::new();
+
+        for action in &actions {
+            if let Action::InstallSnapshot { snapshot } = action {
+                let restored_state_machine = KvStateMachine::restore_snapshot(&snapshot.data)?;
+                restored_snapshots
+                    .push_back((restored_state_machine, snapshot.metadata.addresses.clone()));
+            }
+        }
 
         self.storage.apply_actions(actions.iter())?;
         if self.storage.needs_sync() {
@@ -541,18 +586,13 @@ impl Driver {
                     }
                     EntryKind::Noop => {}
                 },
-                Action::InstallSnapshot { snapshot } => {
-                    match KvStateMachine::restore_snapshot(&snapshot.data) {
-                        Ok(restored_state_machine) => {
-                            self.state_machine = restored_state_machine;
-                        }
-                        Err(error) => {
-                            eprintln!(
-                                "raft-kv server: failed to restore KV state from installed snapshot: {error:?}"
-                            );
-                        }
-                    }
-                    for (peer_id, address) in &snapshot.metadata.addresses {
+                Action::InstallSnapshot { .. } => {
+                    let Some((restored_state_machine, addresses)) = restored_snapshots.pop_front()
+                    else {
+                        continue;
+                    };
+                    self.state_machine = restored_state_machine;
+                    for (peer_id, address) in &addresses {
                         self.peer_addresses
                             .entry(*peer_id)
                             .or_insert_with(|| address.clone());
@@ -970,5 +1010,110 @@ fn outcome_from_apply_result(
             last_sequence,
         },
         None => ClientKvCommandOutcome::Value(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use raft_core::{Snapshot, SnapshotMetadata};
+    use tempfile::TempDir;
+    use tokio::sync::mpsc::error::TryRecvError as MpscTryRecvError;
+    use tokio::sync::oneshot::error::TryRecvError as OneshotTryRecvError;
+
+    #[test]
+    fn invalid_installed_snapshot_stops_batch_before_visibility() {
+        let storage_dir = TempDir::new().expect("temp dir should be created");
+        let wal_path = storage_dir.path().join("wal");
+        let snapshot_dir = storage_dir.path().join("snapshots");
+        std::fs::create_dir_all(&snapshot_dir).expect("snapshot directory should be created");
+        let storage = RaftStorage::open_with_snapshot_dir(wal_path, snapshot_dir)
+            .expect("storage should open");
+
+        let (peer_sender, mut peer_receiver) = mpsc::channel(8);
+        let (new_peer_outbox_sender, _new_peer_outbox_receiver) = mpsc::channel(8);
+        let (request_sender, request_receiver) = mpsc::channel(8);
+        let (client_reply_sender, mut client_reply_receiver) = oneshot::channel();
+        let (ack_sender, mut ack_receiver) = oneshot::channel();
+
+        request_sender
+            .try_send(DriverRequest::ProposeCommand {
+                command: ClientKvCommand {
+                    client_id: 9,
+                    sequence: 1,
+                    op: ClientKvOp::Put {
+                        key: "k".to_owned(),
+                        value: b"v".to_vec(),
+                    },
+                },
+                reply: client_reply_sender,
+            })
+            .expect("queued client request should fit");
+
+        let mut peer_senders = BTreeMap::new();
+        peer_senders.insert(2, peer_sender);
+
+        let mut driver = Driver {
+            node: Node::new(Config::new(1), Configuration::single([1, 2])),
+            state_machine: KvStateMachine::new(),
+            storage,
+            peer_senders,
+            peer_addresses: BTreeMap::new(),
+            new_peer_outbox_sender,
+            outbox_capacity: 8,
+            pending_proposals: BTreeMap::new(),
+            pending_conf_changes: BTreeMap::new(),
+            pending_reads: BTreeMap::new(),
+            next_proposal_id: 1,
+            next_read_id: 1,
+            request_receiver,
+            tick_interval: DEFAULT_TICK_INTERVAL,
+            route_get_through_read_index: true,
+            driver_batch_size: 8,
+        };
+
+        let bad_snapshot = Snapshot::new(
+            SnapshotMetadata {
+                last_included_index: 1,
+                last_included_term: 1,
+                configuration: Configuration::single([1, 2]),
+                addresses: BTreeMap::new(),
+            },
+            b"BAD!".to_vec(),
+        );
+        let first_request = DriverRequest::Peer {
+            envelope: PeerEnvelope {
+                from: 2,
+                to: 1,
+                message: Message::InstallSnapshot {
+                    from: 2,
+                    term: 1,
+                    snapshot: bad_snapshot,
+                },
+            },
+            ack: ack_sender,
+        };
+
+        let error = driver
+            .handle_request_batch(first_request)
+            .expect_err("bad snapshot should stop the batch");
+
+        assert!(matches!(
+            error,
+            DriverError::SnapshotRestore(KvSnapshotError::BadMagic)
+        ));
+        assert!(matches!(
+            peer_receiver.try_recv(),
+            Err(MpscTryRecvError::Empty)
+        ));
+        assert!(matches!(
+            ack_receiver.try_recv(),
+            Err(OneshotTryRecvError::Closed)
+        ));
+        assert!(matches!(
+            client_reply_receiver.try_recv(),
+            Err(OneshotTryRecvError::Empty)
+        ));
+        assert!(driver.storage.recovered().snapshot.is_none());
     }
 }
