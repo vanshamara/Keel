@@ -1,6 +1,9 @@
 # Keel: Raft KV Store
 
 [![CI](https://github.com/vanshamara/Keel/actions/workflows/ci.yml/badge.svg)](https://github.com/vanshamara/Keel/actions/workflows/ci.yml)
+![CodeQL](https://img.shields.io/badge/CodeQL-enabled-brightgreen?logo=github)
+![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange?logo=rust)
+![License](https://img.shields.io/badge/license-MIT-blue)
 
 Keel is a small Raft-backed key-value store written in Rust.
 
@@ -78,6 +81,8 @@ docker compose -f docker/docker-compose.yml down --volumes --remove-orphans
 5. Inspect `crates/raft-core/src/lib.rs` and `crates/linchecker/src`.
 
 ## Architecture
+
+![Keel architecture](docs/assets/architecture.svg)
 
 ```text
 linchecker      history checker and SVG failure view

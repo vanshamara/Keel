@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="430" viewBox="0 0 920 430" role="img" aria-labelledby="title desc">
+  <title id="title">Keel architecture</title>
+  <desc id="desc">Keel separates a pure Raft core from storage, transport, simulation, KV state, benchmarking, and history checking.</desc>
+  <style>
+    .bg { fill: #f8fafc; }
+    .box { fill: #ffffff; stroke: #334155; stroke-width: 1.4; rx: 10; }
+    .core { fill: #dcfce7; stroke: #166534; stroke-width: 1.8; rx: 10; }
+    .storage { fill: #eff6ff; stroke: #1d4ed8; stroke-width: 1.4; rx: 10; }
+    .test { fill: #fff7ed; stroke: #c2410c; stroke-width: 1.4; rx: 10; }
+    .text { fill: #0f172a; font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 18px; font-weight: 700; }
+    .small { fill: #334155; font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 13px; }
+    .arrow { stroke: #475569; stroke-width: 1.8; fill: none; marker-end: url(#arrow); }
+  </style>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L0,6 L9,3 z" fill="#475569"/>
+    </marker>
+  </defs>
+  <rect class="bg" x="0" y="0" width="920" height="430"/>
+
+  <rect class="box" x="350" y="28" width="220" height="72"/>
+  <text class="text" x="460" y="61" text-anchor="middle">raft-kv</text>
+  <text class="small" x="460" y="82" text-anchor="middle">server, CLI, KV state</text>
+
+  <rect class="core" x="350" y="165" width="220" height="82"/>
+  <text class="text" x="460" y="200" text-anchor="middle">raft-core</text>
+  <text class="small" x="460" y="222" text-anchor="middle">pure state machine</text>
+
+  <rect class="storage" x="72" y="310" width="190" height="70"/>
+  <text class="text" x="167" y="340" text-anchor="middle">raft-storage</text>
+  <text class="small" x="167" y="361" text-anchor="middle">WAL, hard state, snapshots</text>
+
+  <rect class="box" x="365" y="310" width="190" height="70"/>
+  <text class="text" x="460" y="340" text-anchor="middle">raft-transport</text>
+  <text class="small" x="460" y="361" text-anchor="middle">gRPC, peers, chaos</text>
+
+  <rect class="test" x="658" y="310" width="190" height="70"/>
+  <text class="text" x="753" y="340" text-anchor="middle">raft-testutil</text>
+  <text class="small" x="753" y="361" text-anchor="middle">deterministic simulator</text>
+
+  <rect class="test" x="72" y="28" width="190" height="70"/>
+  <text class="text" x="167" y="58" text-anchor="middle">linchecker</text>
+  <text class="small" x="167" y="79" text-anchor="middle">history checker</text>
+
+  <rect class="box" x="658" y="28" width="190" height="70"/>
+  <text class="text" x="753" y="58" text-anchor="middle">raft-bench</text>
+  <text class="small" x="753" y="79" text-anchor="middle">workload driver</text>
+
+  <path class="arrow" d="M460 100 L460 162"/>
+  <path class="arrow" d="M350 208 C260 216 215 255 177 307"/>
+  <path class="arrow" d="M460 248 L460 307"/>
+  <path class="arrow" d="M570 208 C660 216 705 255 743 307"/>
+  <path class="arrow" d="M262 63 L347 63"/>
+  <path class="arrow" d="M658 63 L573 63"/>
+</svg>
