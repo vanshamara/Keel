@@ -124,7 +124,7 @@ async fn mixed_burst_drains_reads_and_writes_in_one_batch() {
     let mut mixed_handles = Vec::new();
     for operation_index in 0..8_u64 {
         let servers = cluster.servers.clone();
-        if operation_index % 2 == 0 {
+        if operation_index.is_multiple_of(2) {
             mixed_handles.push(tokio::spawn(async move {
                 let read_outcome = cluster_read_index_get(&servers, "mixed-key-0").await;
                 MixedBurstOutcome::Read(read_outcome)

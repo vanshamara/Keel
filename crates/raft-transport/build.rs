@@ -11,11 +11,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let descriptor_path = PathBuf::from(std::env::var("OUT_DIR")?).join("keel_descriptor.bin");
 
-    tonic_build::configure()
+    tonic_prost_build::configure()
         .build_client(true)
         .build_server(true)
         .file_descriptor_set_path(descriptor_path)
-        .compile(&proto_files, &["proto"])?;
+        .compile_protos(&proto_files, &["proto"])?;
 
     Ok(())
 }

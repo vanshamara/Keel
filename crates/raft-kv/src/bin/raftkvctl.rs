@@ -14,10 +14,11 @@ use raft_transport::{
 
 const DEFAULT_MAX_ATTEMPTS: usize = 12;
 const RETRY_DELAY: Duration = Duration::from_millis(100);
+const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_millis(3000);
 
 const USAGE: &str = "\
 Usage:
-  raftkvctl --peers <peers.toml path> [--client-id <id>] [--max-attempts <n>] <command> [args...]
+  raftkvctl --peers <peers.toml path> [--client-id <id>] [--max-attempts <n>] [--rpc-timeout <ms>] <command> [args...]
 
 KV Commands:
   get <key>                      Read the value of <key> via ReadIndex (linearizable).
@@ -35,6 +36,12 @@ By default each invocation uses a fresh client id derived from the current
 time and process id, so retries within a single invocation are deduplicated
 but separate invocations are treated as independent clients. Pass --client-id
 explicitly when the caller manages dedup state externally.
+
+--rpc-timeout bounds each individual connect attempt and each individual RPC
+call (milliseconds, default 3000). A leader that has lost quorum will accept
+the request and hold it open indefinitely while it waits for heartbeat acks
+that will never arrive; this timeout makes the CLI cycle to the next peer
+instead of hanging.
 ";
 
 #[derive(Debug)]
@@ -72,6 +79,7 @@ struct CliArgs {
     peers_path: PathBuf,
     client_id: u64,
     max_attempts: usize,
+    rpc_timeout: Duration,
     command: CliCommand,
 }
 
@@ -155,9 +163,13 @@ async fn run_client_command() -> Result<(), ClientCliError> {
 
     match parsed_args.command {
         CliCommand::Get { key } => {
-            let outcome =
-                read_index_get_with_retry(&cluster_config, key.clone(), parsed_args.max_attempts)
-                    .await?;
+            let outcome = read_index_get_with_retry(
+                &cluster_config,
+                key.clone(),
+                parsed_args.max_attempts,
+                parsed_args.rpc_timeout,
+            )
+            .await?;
             print_read_index_outcome(&key, outcome);
         }
         CliCommand::Put { key, value } => {
@@ -171,6 +183,7 @@ async fn run_client_command() -> Result<(), ClientCliError> {
                 1,
                 command_op,
                 parsed_args.max_attempts,
+                parsed_args.rpc_timeout,
             )
             .await?;
             print_command_outcome("put", &key, outcome)?;
@@ -183,6 +196,7 @@ async fn run_client_command() -> Result<(), ClientCliError> {
                 1,
                 command_op,
                 parsed_args.max_attempts,
+                parsed_args.rpc_timeout,
             )
             .await?;
             print_command_outcome("delete", &key, outcome)?;
@@ -203,34 +217,51 @@ async fn run_client_command() -> Result<(), ClientCliError> {
                 1,
                 command_op,
                 parsed_args.max_attempts,
+                parsed_args.rpc_timeout,
             )
             .await?;
             print_command_outcome("cas", &key, outcome)?;
         }
         CliCommand::ConfList => {
-            let snapshot =
-                get_configuration_with_retry(&cluster_config, parsed_args.max_attempts).await?;
+            let snapshot = get_configuration_with_retry(
+                &cluster_config,
+                parsed_args.max_attempts,
+                parsed_args.rpc_timeout,
+            )
+            .await?;
             print_configuration_snapshot(&snapshot);
         }
         CliCommand::ConfAddLearner { id, address } => {
             let spec = ConfChangeSpec::AddLearner { id, address };
-            let outcome =
-                propose_conf_change_with_retry(&cluster_config, spec, parsed_args.max_attempts)
-                    .await?;
+            let outcome = propose_conf_change_with_retry(
+                &cluster_config,
+                spec,
+                parsed_args.max_attempts,
+                parsed_args.rpc_timeout,
+            )
+            .await?;
             print_conf_change_outcome("add-learner", outcome)?;
         }
         CliCommand::ConfPromote { id } => {
             let spec = ConfChangeSpec::Promote { id };
-            let outcome =
-                propose_conf_change_with_retry(&cluster_config, spec, parsed_args.max_attempts)
-                    .await?;
+            let outcome = propose_conf_change_with_retry(
+                &cluster_config,
+                spec,
+                parsed_args.max_attempts,
+                parsed_args.rpc_timeout,
+            )
+            .await?;
             print_conf_change_outcome("promote", outcome)?;
         }
         CliCommand::ConfRemove { id } => {
             let spec = ConfChangeSpec::Remove { id };
-            let outcome =
-                propose_conf_change_with_retry(&cluster_config, spec, parsed_args.max_attempts)
-                    .await?;
+            let outcome = propose_conf_change_with_retry(
+                &cluster_config,
+                spec,
+                parsed_args.max_attempts,
+                parsed_args.rpc_timeout,
+            )
+            .await?;
             print_conf_change_outcome("remove", outcome)?;
         }
     }
@@ -242,6 +273,7 @@ async fn propose_conf_change_with_retry(
     cluster_config: &StaticClusterConfig,
     spec: ConfChangeSpec,
     max_attempts: usize,
+    rpc_timeout: Duration,
 ) -> Result<ClientConfChangeOutcome, ClientCliError> {
     let proposal = ClientConfChangeProposal { spec };
     let mut target_peer_index: usize = 0;
@@ -249,28 +281,53 @@ async fn propose_conf_change_with_retry(
 
     for _attempt in 0..max_attempts {
         let target_peer = &cluster_config.peers[target_peer_index];
-        let mut client = match GrpcKvClient::connect(target_peer.uri.clone()).await {
-            Ok(connected_client) => connected_client,
-            Err(error) => {
-                last_status_text = format!(
-                    "connect to {} ({}) failed: {error}",
-                    target_peer.node_id, target_peer.uri
-                );
-                target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
-                tokio::time::sleep(RETRY_DELAY).await;
-                continue;
-            }
-        };
-        match client.send_propose_conf_change(proposal.clone()).await {
-            Ok(ClientConfChangeOutcome::NotLeader { leader_id }) => {
+        let mut client =
+            match tokio::time::timeout(rpc_timeout, GrpcKvClient::connect(target_peer.uri.clone()))
+                .await
+            {
+                Ok(Ok(connected_client)) => connected_client,
+                Ok(Err(error)) => {
+                    last_status_text = format!(
+                        "connect to {} ({}) failed: {error}",
+                        target_peer.node_id, target_peer.uri
+                    );
+                    target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
+                    tokio::time::sleep(RETRY_DELAY).await;
+                    continue;
+                }
+                Err(_) => {
+                    last_status_text = format!(
+                        "connect to {} ({}) timed out after {:?}",
+                        target_peer.node_id, target_peer.uri, rpc_timeout
+                    );
+                    target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
+                    tokio::time::sleep(RETRY_DELAY).await;
+                    continue;
+                }
+            };
+        match tokio::time::timeout(
+            rpc_timeout,
+            client.send_propose_conf_change(proposal.clone()),
+        )
+        .await
+        {
+            Ok(Ok(ClientConfChangeOutcome::NotLeader { leader_id })) => {
                 target_peer_index =
                     follow_leader_hint(&cluster_config.peers, leader_id, target_peer_index);
                 last_status_text = format!("peer reported NotLeader (hint={leader_id:?})");
                 tokio::time::sleep(RETRY_DELAY).await;
             }
-            Ok(outcome) => return Ok(outcome),
-            Err(error) => {
+            Ok(Ok(outcome)) => return Ok(outcome),
+            Ok(Err(error)) => {
                 last_status_text = format!("peer {} returned error: {error}", target_peer.node_id);
+                target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
+                tokio::time::sleep(RETRY_DELAY).await;
+            }
+            Err(_) => {
+                last_status_text = format!(
+                    "peer {} did not respond within {:?} (likely leader without quorum)",
+                    target_peer.node_id, rpc_timeout
+                );
                 target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
                 tokio::time::sleep(RETRY_DELAY).await;
             }
@@ -286,28 +343,49 @@ async fn propose_conf_change_with_retry(
 async fn get_configuration_with_retry(
     cluster_config: &StaticClusterConfig,
     max_attempts: usize,
+    rpc_timeout: Duration,
 ) -> Result<raft_transport::ClusterConfigurationSnapshot, ClientCliError> {
     let mut target_peer_index: usize = 0;
     let mut last_status_text = String::from("no attempt made");
 
     for _attempt in 0..max_attempts {
         let target_peer = &cluster_config.peers[target_peer_index];
-        let mut client = match GrpcKvClient::connect(target_peer.uri.clone()).await {
-            Ok(connected_client) => connected_client,
-            Err(error) => {
-                last_status_text = format!(
-                    "connect to {} ({}) failed: {error}",
-                    target_peer.node_id, target_peer.uri
-                );
+        let mut client =
+            match tokio::time::timeout(rpc_timeout, GrpcKvClient::connect(target_peer.uri.clone()))
+                .await
+            {
+                Ok(Ok(connected_client)) => connected_client,
+                Ok(Err(error)) => {
+                    last_status_text = format!(
+                        "connect to {} ({}) failed: {error}",
+                        target_peer.node_id, target_peer.uri
+                    );
+                    target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
+                    tokio::time::sleep(RETRY_DELAY).await;
+                    continue;
+                }
+                Err(_) => {
+                    last_status_text = format!(
+                        "connect to {} ({}) timed out after {:?}",
+                        target_peer.node_id, target_peer.uri, rpc_timeout
+                    );
+                    target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
+                    tokio::time::sleep(RETRY_DELAY).await;
+                    continue;
+                }
+            };
+        match tokio::time::timeout(rpc_timeout, client.get_configuration()).await {
+            Ok(Ok(snapshot)) => return Ok(snapshot),
+            Ok(Err(error)) => {
+                last_status_text = format!("peer {} returned error: {error}", target_peer.node_id);
                 target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
                 tokio::time::sleep(RETRY_DELAY).await;
-                continue;
             }
-        };
-        match client.get_configuration().await {
-            Ok(snapshot) => return Ok(snapshot),
-            Err(error) => {
-                last_status_text = format!("peer {} returned error: {error}", target_peer.node_id);
+            Err(_) => {
+                last_status_text = format!(
+                    "peer {} did not respond within {:?}",
+                    target_peer.node_id, rpc_timeout
+                );
                 target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
                 tokio::time::sleep(RETRY_DELAY).await;
             }
@@ -387,6 +465,7 @@ async fn submit_command_with_retry(
     sequence: u64,
     op: ClientKvOp,
     max_attempts: usize,
+    rpc_timeout: Duration,
 ) -> Result<ClientKvCommandOutcome, ClientCliError> {
     let command = ClientKvCommand {
         client_id,
@@ -400,29 +479,49 @@ async fn submit_command_with_retry(
     for _attempt in 0..max_attempts {
         let target_peer = &cluster_config.peers[target_peer_index];
 
-        let mut client = match GrpcKvClient::connect(target_peer.uri.clone()).await {
-            Ok(connected_client) => connected_client,
-            Err(error) => {
-                last_status_text = format!(
-                    "connect to {} ({}) failed: {error}",
-                    target_peer.node_id, target_peer.uri
-                );
-                target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
-                tokio::time::sleep(RETRY_DELAY).await;
-                continue;
-            }
-        };
+        let mut client =
+            match tokio::time::timeout(rpc_timeout, GrpcKvClient::connect(target_peer.uri.clone()))
+                .await
+            {
+                Ok(Ok(connected_client)) => connected_client,
+                Ok(Err(error)) => {
+                    last_status_text = format!(
+                        "connect to {} ({}) failed: {error}",
+                        target_peer.node_id, target_peer.uri
+                    );
+                    target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
+                    tokio::time::sleep(RETRY_DELAY).await;
+                    continue;
+                }
+                Err(_) => {
+                    last_status_text = format!(
+                        "connect to {} ({}) timed out after {:?}",
+                        target_peer.node_id, target_peer.uri, rpc_timeout
+                    );
+                    target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
+                    tokio::time::sleep(RETRY_DELAY).await;
+                    continue;
+                }
+            };
 
-        match client.send_command(command.clone()).await {
-            Ok(ClientKvCommandOutcome::NotLeader { leader_id }) => {
+        match tokio::time::timeout(rpc_timeout, client.send_command(command.clone())).await {
+            Ok(Ok(ClientKvCommandOutcome::NotLeader { leader_id })) => {
                 target_peer_index =
                     follow_leader_hint(&cluster_config.peers, leader_id, target_peer_index);
                 last_status_text = format!("peer reported NotLeader (hint={leader_id:?})");
                 tokio::time::sleep(RETRY_DELAY).await;
             }
-            Ok(outcome) => return Ok(outcome),
-            Err(error) => {
+            Ok(Ok(outcome)) => return Ok(outcome),
+            Ok(Err(error)) => {
                 last_status_text = format!("peer {} returned error: {error}", target_peer.node_id);
+                target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
+                tokio::time::sleep(RETRY_DELAY).await;
+            }
+            Err(_) => {
+                last_status_text = format!(
+                    "peer {} did not respond within {:?} (likely leader without quorum)",
+                    target_peer.node_id, rpc_timeout
+                );
                 target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
                 tokio::time::sleep(RETRY_DELAY).await;
             }
@@ -439,6 +538,7 @@ async fn read_index_get_with_retry(
     cluster_config: &StaticClusterConfig,
     key: String,
     max_attempts: usize,
+    rpc_timeout: Duration,
 ) -> Result<ClientReadIndexOutcome, ClientCliError> {
     let read_id = derive_unique_id();
 
@@ -448,34 +548,54 @@ async fn read_index_get_with_retry(
     for _attempt in 0..max_attempts {
         let target_peer = &cluster_config.peers[target_peer_index];
 
-        let mut client = match GrpcKvClient::connect(target_peer.uri.clone()).await {
-            Ok(connected_client) => connected_client,
-            Err(error) => {
-                last_status_text = format!(
-                    "connect to {} ({}) failed: {error}",
-                    target_peer.node_id, target_peer.uri
-                );
-                target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
-                tokio::time::sleep(RETRY_DELAY).await;
-                continue;
-            }
-        };
+        let mut client =
+            match tokio::time::timeout(rpc_timeout, GrpcKvClient::connect(target_peer.uri.clone()))
+                .await
+            {
+                Ok(Ok(connected_client)) => connected_client,
+                Ok(Err(error)) => {
+                    last_status_text = format!(
+                        "connect to {} ({}) failed: {error}",
+                        target_peer.node_id, target_peer.uri
+                    );
+                    target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
+                    tokio::time::sleep(RETRY_DELAY).await;
+                    continue;
+                }
+                Err(_) => {
+                    last_status_text = format!(
+                        "connect to {} ({}) timed out after {:?}",
+                        target_peer.node_id, target_peer.uri, rpc_timeout
+                    );
+                    target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
+                    tokio::time::sleep(RETRY_DELAY).await;
+                    continue;
+                }
+            };
 
         let request = ClientReadIndexGet {
             key: key.clone(),
             read_id,
         };
 
-        match client.send_read_index_get(request).await {
-            Ok(ClientReadIndexOutcome::NotLeader { leader_id }) => {
+        match tokio::time::timeout(rpc_timeout, client.send_read_index_get(request)).await {
+            Ok(Ok(ClientReadIndexOutcome::NotLeader { leader_id })) => {
                 target_peer_index =
                     follow_leader_hint(&cluster_config.peers, leader_id, target_peer_index);
                 last_status_text = format!("peer reported NotLeader (hint={leader_id:?})");
                 tokio::time::sleep(RETRY_DELAY).await;
             }
-            Ok(outcome) => return Ok(outcome),
-            Err(error) => {
+            Ok(Ok(outcome)) => return Ok(outcome),
+            Ok(Err(error)) => {
                 last_status_text = format!("peer {} returned error: {error}", target_peer.node_id);
+                target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
+                tokio::time::sleep(RETRY_DELAY).await;
+            }
+            Err(_) => {
+                last_status_text = format!(
+                    "peer {} did not respond within {:?} (likely leader without quorum)",
+                    target_peer.node_id, rpc_timeout
+                );
                 target_peer_index = (target_peer_index + 1) % cluster_config.peers.len();
                 tokio::time::sleep(RETRY_DELAY).await;
             }
@@ -568,6 +688,7 @@ fn parse_args(
     let mut peers_path: Option<PathBuf> = None;
     let mut client_id: Option<u64> = None;
     let mut max_attempts: usize = DEFAULT_MAX_ATTEMPTS;
+    let mut rpc_timeout: Duration = DEFAULT_RPC_TIMEOUT;
     let mut positional_arguments: Vec<String> = Vec::new();
 
     let mut iter = raw_arguments.into_iter();
@@ -608,6 +729,20 @@ fn parse_args(
                 }
                 max_attempts = parsed_attempts;
             }
+            "--rpc-timeout" => {
+                let value_text = take_string_argument("--rpc-timeout", iter.next())?;
+                let parsed_millis: u64 = value_text.parse().map_err(|_| {
+                    ClientCliError::Usage(format!(
+                        "expected an unsigned integer of milliseconds for --rpc-timeout, got `{value_text}`"
+                    ))
+                })?;
+                if parsed_millis == 0 {
+                    return Err(ClientCliError::Usage(
+                        "--rpc-timeout must be at least 1".to_owned(),
+                    ));
+                }
+                rpc_timeout = Duration::from_millis(parsed_millis);
+            }
             "--help" | "-h" => {
                 return Err(ClientCliError::Usage(String::new()));
             }
@@ -632,6 +767,7 @@ fn parse_args(
         peers_path,
         client_id: resolved_client_id,
         max_attempts,
+        rpc_timeout,
         command: parsed_command,
     })
 }
@@ -801,5 +937,65 @@ mod tests {
                 (6, "http://learner6".to_owned()),
             ]
         );
+    }
+
+    fn os_args(parts: &[&str]) -> Vec<OsString> {
+        parts.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parse_args_defaults_rpc_timeout_when_flag_absent() {
+        let parsed = parse_args(os_args(&["--peers", "peers.toml", "get", "foo"]))
+            .expect("default args should parse");
+
+        assert_eq!(parsed.rpc_timeout, DEFAULT_RPC_TIMEOUT);
+    }
+
+    #[test]
+    fn parse_args_accepts_custom_rpc_timeout() {
+        let parsed = parse_args(os_args(&[
+            "--peers",
+            "peers.toml",
+            "--rpc-timeout",
+            "1500",
+            "get",
+            "foo",
+        ]))
+        .expect("custom rpc-timeout should parse");
+
+        assert_eq!(parsed.rpc_timeout, Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn parse_args_rejects_zero_rpc_timeout() {
+        let error = parse_args(os_args(&[
+            "--peers",
+            "peers.toml",
+            "--rpc-timeout",
+            "0",
+            "get",
+            "foo",
+        ]))
+        .expect_err("zero rpc-timeout should be rejected");
+
+        let ClientCliError::Usage(message) = error else {
+            panic!("expected usage error, got {error:?}");
+        };
+        assert!(message.contains("--rpc-timeout"));
+    }
+
+    #[test]
+    fn parse_args_rejects_non_integer_rpc_timeout() {
+        let error = parse_args(os_args(&[
+            "--peers",
+            "peers.toml",
+            "--rpc-timeout",
+            "abc",
+            "get",
+            "foo",
+        ]))
+        .expect_err("non-integer rpc-timeout should be rejected");
+
+        assert!(matches!(error, ClientCliError::Usage(_)));
     }
 }

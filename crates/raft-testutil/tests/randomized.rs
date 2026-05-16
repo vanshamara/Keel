@@ -32,14 +32,14 @@ fn randomized_five_node_agreement_with_reordering_and_drops() {
             .run_until_leader_reordered(60)
             .unwrap_or_else(|| panic!("seed {seed} did not elect a leader"));
 
-        for proposal_id in 1..=20 {
-            if proposal_id % 4 == 0 {
+        for proposal_id in 1_u64..=20 {
+            if proposal_id.is_multiple_of(4) {
                 cluster.tick_all();
                 cluster.drop_random_message();
                 cluster.deliver_all_reordered();
             }
 
-            if proposal_id % 5 == 0 {
+            if proposal_id.is_multiple_of(5) {
                 cluster.reorder_next_message_to_back();
             }
 

@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 
 use raft_bench::{BenchmarkReport, LatencySummary, Workload, WorkloadKind};
 use tokio::task::JoinError;
-use tonic::body::BoxBody;
+use tonic::body::Body as BoxBody;
 use tonic::codegen::{http, Body, Bytes, StdError};
 use tonic::transport::{Channel, Endpoint};
+use tonic_prost::ProstCodec;
 
 const DEFAULT_ENDPOINTS: &str = "http://127.0.0.1:23791,http://127.0.0.1:23792,http://127.0.0.1:23793,http://127.0.0.1:23794,http://127.0.0.1:23795";
 const DEFAULT_MAX_ATTEMPTS: usize = 12;
@@ -456,7 +457,7 @@ async fn run_mixed_read_write(
                 let key_index = operation_index % preload_count;
                 let operation_start = Instant::now();
 
-                if operation_index % 2 == 0 {
+                if operation_index.is_multiple_of(2) {
                     worker
                         .range(
                             make_key(
@@ -535,7 +536,7 @@ fn operations_for_worker(
     }
 
     let remaining = total_operations - worker_index;
-    (remaining + worker_count - 1) / worker_count
+    remaining.div_ceil(worker_count)
 }
 
 fn report_from_operation_latencies(
@@ -847,7 +848,7 @@ where
             tonic::Status::unknown(format!("service was not ready: {}", error.into()))
         })?;
 
-        let codec = tonic::codec::ProstCodec::default();
+        let codec = ProstCodec::default();
         let path = http::uri::PathAndQuery::from_static("/etcdserverpb.KV/Range");
         self.inner.unary(request.into_request(), path, codec).await
     }
@@ -860,7 +861,7 @@ where
             tonic::Status::unknown(format!("service was not ready: {}", error.into()))
         })?;
 
-        let codec = tonic::codec::ProstCodec::default();
+        let codec = ProstCodec::default();
         let path = http::uri::PathAndQuery::from_static("/etcdserverpb.KV/Put");
         self.inner.unary(request.into_request(), path, codec).await
     }

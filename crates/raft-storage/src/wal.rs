@@ -68,6 +68,7 @@ impl Wal {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&path)?;
         let (records, end_offset) = scan_and_recover(&mut file)?;
 

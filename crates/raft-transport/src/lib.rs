@@ -582,7 +582,16 @@ mod tests {
 
     #[test]
     fn descriptor_set_is_generated() {
-        assert!(!proto::DESCRIPTOR_SET.is_empty());
+        // The file_descriptor_set! macro emits a non-empty const at compile
+        // time, so check for evidence that our specific proto packages were
+        // compiled in rather than asserting non-emptiness (always true).
+        let descriptor_bytes = proto::DESCRIPTOR_SET;
+        assert!(descriptor_bytes
+            .windows(b"keel.raft.v1".len())
+            .any(|window| window == b"keel.raft.v1"));
+        assert!(descriptor_bytes
+            .windows(b"keel.kv.v1".len())
+            .any(|window| window == b"keel.kv.v1"));
     }
 
     #[test]

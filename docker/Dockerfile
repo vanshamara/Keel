@@ -6,7 +6,7 @@
 # Stage 2 ships only the two release binaries plus CA certificates on a small
 # Debian base so the runtime image stays minimal.
 
-FROM rust:1.75-slim-bookworm AS builder
+FROM rust:1.90-slim-bookworm AS builder
 
 WORKDIR /build
 

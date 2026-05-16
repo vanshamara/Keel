@@ -334,7 +334,7 @@ fn make_value(operation_index: usize, value_bytes: usize) -> Vec<u8> {
 fn percentile(sorted_samples: &[Duration], percentile_value: usize) -> Duration {
     let last_index = sorted_samples.len() - 1;
     let rank = percentile_value * last_index;
-    let index = (rank + 99) / 100;
+    let index = rank.div_ceil(100);
 
     sorted_samples[index.min(last_index)]
 }
@@ -510,7 +510,7 @@ async fn run_mixed_read_write(
                 let key_index = operation_index % preload_count;
                 let operation_start = Instant::now();
 
-                if operation_index % 2 == 0 {
+                if operation_index.is_multiple_of(2) {
                     let read_request = ClientReadIndexGet {
                         key: make_key("mixed-key", key_index, worker_config.workload.key_bytes),
                         read_id: worker_config.client_id_base + 30_000_000 + operation_index as u64,
